@@ -23,6 +23,51 @@
 # const ldflags could not override).
 set -euo pipefail
 
+# P0 (instgoflags835, makegoflags834 install.sh-mirror
+# residual): the captures below are guarded, but the
+# environment still reached the go tool itself.
+# GOFLAGS=-overlay=<json> replaces source files during every
+# build_one go build (probe-verified go1.27.4: claimed
+# version stamp intact, overlaid code baked), and
+# -tags/-gcflags/-mod reshape the build the same class,
+# while the version sanity check still passes green. The
+# GOENV file is a second source: empty env GOFLAGS does not
+# override GOENV GOFLAGS, GOENV=off + GOFLAGS= empty does.
+# Pin both, exported, before any build (hermetic go config;
+# no GOFLAGS/GOENV use in CI/scripts/docs). Residual:
+# CHECK_BIN seam, shape-valid forged stream; GOENV-reliant
+# hosts (private GOPROXY in GOENV) fail closed red, never
+# green. install_ldprov813_test.go guards every build.
+GOFLAGS=""
+GOENV="off"
+export GOFLAGS GOENV
+# P0 (insttoolchain839, gotoolchain838 install.sh-mirror
+# residual): GOFLAGS/GOENV are pinned above, but
+# GOTOOLCHAIN still reached the go tool itself.
+# Probe on main 0edb5346 (real install.sh, local
+# go1.27.4): GOTOOLCHAIN=go1.27.5+path with a forged
+# go1.27.5 first on PATH made the real go tool exec the
+# forged binary as its toolchain for all 3 build_one
+# builds, env unneutralised — install only went red at
+# the version sanity check because the forged binary
+# wrote nothing; a forged toolchain writing a fake
+# binary that prints the expected version line goes
+# fully green. Same-version +path does not switch; a
+# higher version does. GOWORK source-reshape is
+# red/by-design on this zero-dependency module
+# (gotoolchain838 probe), but workspace mode is unpinned
+# hermeticity debt: stray go.work discovery, a future
+# dependency's replace, go.work go/toolchain lines
+# feeding the switch. Pin both, exported, in this block
+# ahead of every go invocation (the only go exec site
+# is build_one; GO resolution is command -v, no exec).
+# Residual: forged `go` on PATH (operator seam); local
+# go older than go.mod fails closed red, never green.
+# install_ldprov813_test.go guards every build.
+GOTOOLCHAIN="local"
+GOWORK="off"
+export GOTOOLCHAIN GOWORK
+
 PROG="install.sh"
 PREFIX=""
 WITH_SYSTEMD=0
@@ -101,12 +146,42 @@ fi
 
 # Build info for `orion version`. Outside a git checkout the commit
 # is "unknown" and version.String() leaves it out.
+# P0 (instldprov813, makeldprov812 install.sh-mirror residual):
+# these captures feed the -ldflags string below and were
+# unvalidated — a wrapper git/date exiting 0 with garbage or
+# space-bearing output injected extra -X flags (forged
+# Version/Commit) and fake provenance while the install stayed
+# green. Each capture is now exact-shape-or-unknown/empty:
+# COMMIT is the git rev-parse --short shape (7-40 lower-hex) or
+# unknown, BUILD_DATE is exact YYYY-MM-DDTHH:MM:SSZ or unknown,
+# TAG_VERSION is a release version shape or empty (no -X, source
+# default). Genuine values byte-identical.
+# install_ldprov813_test.go guards all three captures.
+# P0 (instdaterange818, cidaterange816/makedaterange817
+# install.sh mirror): digit shape alone accepted an impossible
+# 9999-99-99T99:99:99Z into ldflags BuildDate, green.
+# BUILD_DATE now also guards range-valid month 01-12, day
+# 01-31, hour 00-23, minute/second 00-59, else unknown;
+# genuine date byte-identical. Residual: range-valid forged
+# date. (Feb-31/leap/year-0000 closed by instdatecal822
+# below.)
+# P0 (instdatecal822, cidatecal820 install.sh mirror): the
+# BUILD_DATE guard was range-valid only, so a wrapper date
+# exiting 0 with 2026-02-31, non-leap 2026-02-29,
+# 2026-04-31 or 0000-01-01 baked an impossible timestamp
+# into ldflags BuildDate, green. BUILD_DATE now also guards
+# calendar-valid year >= 1, 30-day months, Feb leap rule
+# 4/100/400, else unknown; genuine date byte-identical.
+# Residual: calendar-valid forged date.
+# install_ldprov813_test.go guards the capture.
 if command -v git >/dev/null 2>&1 && COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)"; then
 	:
 else
 	COMMIT="unknown"
 fi
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+[[ $COMMIT =~ ^[0-9a-f]{7,40}$ ]] || COMMIT="unknown"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || BUILD_DATE=""
+[[ $BUILD_DATE =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$ ]] && { y=$((10#${BUILD_DATE:0:4})); m=$((10#${BUILD_DATE:5:2})); d=$((10#${BUILD_DATE:8:2})); [ $y -ge 1 ] && case $m in 4|6|9|11) [ $d -le 30 ];; 2) if [ $((y%4)) -eq 0 ] && { [ $((y%100)) -ne 0 ] || [ $((y%400)) -eq 0 ]; }; then [ $d -le 29 ]; else [ $d -le 28 ]; fi;; *) true;; esac; } || BUILD_DATE="unknown"
 # Version from the exact-match tag (v0.2.0-rc11 -> 0.2.0-rc11). On an
 # untagged commit TAG_VERSION is empty and Version is left at its
 # source default (see internal/version/version.go), so the installed
@@ -115,9 +190,26 @@ TAG_VERSION=""
 if command -v git >/dev/null 2>&1; then
 	TAG_VERSION="$(git -C "$REPO_ROOT" describe --tags --exact-match 2>/dev/null | sed -E 's/^v//')" || TAG_VERSION=""
 fi
+[[ $TAG_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || TAG_VERSION=""
 LDFLAGS="-X github.com/irfan/orion/internal/version.Commit=${COMMIT} -X github.com/irfan/orion/internal/version.BuildDate=${BUILD_DATE}"
 if [ -n "$TAG_VERSION" ]; then
 	LDFLAGS="$LDFLAGS -X github.com/irfan/orion/internal/version.Version=${TAG_VERSION}"
+fi
+# P0 (instverdef825, makeverdef824 install.sh mirror): the
+# "building orion ... (version ...)" echo fallback captured the
+# source default with an unvalidated greedy sed (LAST quoted
+# string, no shape/single-line pin), so valid Go
+# `var Version = "0.2.0-rc25" // pinned "not-a-version"` made the
+# install log publish a fake version green while the binary
+# reports 0.2.0-rc25. DISPLAY_VERSION is TAG_VERSION, else the
+# FIRST quoted string exact-shape-or-unknown (single-line
+# pinned, makeverdef824 pattern); genuine default byte-
+# identical. Residual: shape-valid wrong default in version.go.
+# install_ldprov813_test.go guards the capture.
+DISPLAY_VERSION="$TAG_VERSION"
+if [ -z "$DISPLAY_VERSION" ]; then
+	DISPLAY_VERSION="$(grep -E '^var Version' internal/version/version.go 2>/dev/null | sed -E 's/^[^"]*"([^"]+)".*/\1/' 2>/dev/null)" || DISPLAY_VERSION=""
+	[[ $DISPLAY_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || DISPLAY_VERSION="unknown"
 fi
 
 # Install target: an explicit --prefix wins; otherwise /usr/local/bin
@@ -185,7 +277,7 @@ build_one() {
 	STAGE_TMP="${STAGE_TMP% $tmp}"
 }
 
-echo "building orion, oriond and orion-seccomp (version ${TAG_VERSION:-$(grep -E '^var Version' internal/version/version.go | sed -E 's/.*"([^"]+)".*/\1/')}, commit ${COMMIT}, built ${BUILD_DATE})..."
+echo "building orion, oriond and orion-seccomp (version ${DISPLAY_VERSION}, commit ${COMMIT}, built ${BUILD_DATE})..."
 build_one ./cmd/orion orion
 if [ -d cmd/oriond ]; then
 	build_one ./cmd/oriond oriond
@@ -307,7 +399,69 @@ fi
 
 # Sanity check: the installed binary must at least report its version
 # (needs no config, so a broken config cannot fail the install).
-"$BIN_DIR/orion" version
+# P0 (instsanver827, makeverstat772 deploy-side mirror residual):
+# only the exit status mattered — the output was never compared
+# against the provenance claimed in the building echo and baked
+# via ldflags, so a binary reporting a fake version/commit/date
+# (ldflags -X drift, stale pair) installed green. Capture the
+# output, print it unchanged, and die on a nonzero status,
+# non-single-line output, a wrong program/version field, or a
+# missing commit/built token. Each comparison is skipped only
+# when this script's own value is the intentional unknown
+# fallback (the binary then reports the source default, the
+# embedded vcs revision, or no date). Genuine lines, dirty
+# marker included, pass byte-identical.
+# install_ldprov813_test.go guards the check.
+# P0 (instdsan829, instsanver827 residual): only orion was
+# bound. oriond is built with the same LDFLAGS and prints
+# `oriond <version.String()> ...` for `version`, but nothing
+# ran it at install time, so a stale/mixed daemon pair (fake
+# version/commit/date) installed green — and the daemon is
+# the long-running poller. The binding is one function run
+# for both binaries (prog=orion / oriond).
+# P0 (secver831, instdsan829 residual): orion-seccomp had no
+# version command, so it stayed unbound — built with the same
+# LDFLAGS and installed next to the pair, yet never run at
+# install time, so a stale/mismatched helper (the binary that
+# confines code_exec/MCP and opted-in shell_exec) installed
+# green. The launcher now answers the exact single argument
+# `version` with `orion-seccomp <version.String()>`, and the
+# same binding runs for it; its install is required above, so
+# the binary is always present to bind.
+check_version_sanity() {
+	# $1 = binary path, $2 = expected program field
+	local bin="$1" prog="$2" out status got_prog rest got
+	out="$("$bin" version)" && status=0 || status=$?
+	[ -n "$out" ] && printf '%s\n' "$out"
+	[ "$status" -eq 0 ] || die "version sanity check failed: $bin version exited $status — the installed binary does not report its version cleanly; do not use this install"
+	case "$out" in
+	*$'\n'*) die "version sanity check failed: $bin version printed multiple lines ('$out') — expected one '$prog <version> ...' line; do not use this install" ;;
+	esac
+	got_prog="${out%% *}"
+	rest="${out#* }"
+	got="${rest%% *}"
+	[ "$got_prog" = "$prog" ] || die "version sanity check failed: $bin version reports '$out', not an '$prog <version> ...' line; do not use this install"
+	if [ "$DISPLAY_VERSION" != "unknown" ] && [ "$got" != "$DISPLAY_VERSION" ]; then
+		die "version sanity check failed: $bin version reports version '$got' but this install claimed '$DISPLAY_VERSION' — ldflags provenance did not land or the pair is stale; do not use this install"
+	fi
+	if [ "$COMMIT" != "unknown" ]; then
+		case " $out " in
+		*" commit $COMMIT "*) ;;
+		*) die "version sanity check failed: $bin version reports '$out' without 'commit $COMMIT' — ldflags provenance did not land or the pair is stale; do not use this install" ;;
+		esac
+	fi
+	if [ "$BUILD_DATE" != "unknown" ]; then
+		case " $out " in
+		*" built $BUILD_DATE "*) ;;
+		*) die "version sanity check failed: $bin version reports '$out' without 'built $BUILD_DATE' — ldflags provenance did not land or the pair is stale; do not use this install" ;;
+		esac
+	fi
+}
+check_version_sanity "$BIN_DIR/orion" orion
+if [ "$HAS_ORIOND" -eq 1 ]; then
+	check_version_sanity "$BIN_DIR/oriond" oriond
+fi
+check_version_sanity "$BIN_DIR/orion-seccomp" orion-seccomp
 if ! "$BIN_DIR/orion" config show >/dev/null 2>&1; then
 	# A config that is not valid JSON at all cannot hold usable keys
 	# — it is almost certainly a torn write from an interrupted
