@@ -1617,7 +1617,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 			switch strings.ToLower(strings.TrimSpace(args)) {
 			case "":
 				state := onOff(env.Session(chatID).FooterEnabled)
-				return fmt.Sprintf("Footer: %s.\nThe footer shows tokens + cache hit only. A missing usage receipt shows UNKNOWN. Estimated totals are marked (est.). Route details and step counts stay in the turn log.\nUse /footer on or /footer off to change it.", state), nil
+				return fmt.Sprintf("Footer: %s.\nThe footer shows tokens + cache hit only (for example, — 12,000 tokens · 6,000 cached). A missing usage receipt shows UNKNOWN. Estimated totals are marked (est.). Route details and step counts stay in the turn log.\nUse /footer on or /footer off to change it.", state), nil
 			case "on", "off":
 				on := args == "on"
 				if err := env.SetFooter(chatID, on); err != nil {
