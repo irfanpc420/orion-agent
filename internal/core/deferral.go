@@ -169,6 +169,9 @@ func parseRevealedNames(result string) ([]string, bool) {
 // The tool itself is stateless and cannot know the skill state;
 // the filter lives here, in exactly one place.
 func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (tools.ToolResult, bool) {
+	if a.cfg != nil && a.cfg.ProviderRouting {
+		return a.prepareCapability(args)
+	}
 	res, err := a.tools.ExecuteResultWithCap(ctx, tc.Name, args, a.toolResultCapBytes())
 	result := res.Text
 	if err != nil {

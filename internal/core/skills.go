@@ -243,6 +243,9 @@ func (a *Agent) toolDefinitions() []model.ToolDefinition {
 // provider (Anthropic) can cache the core prefix even after a
 // reveal changes the tail.
 func (a *Agent) toolDefinitionsWithStable() ([]model.ToolDefinition, int) {
+	if a.cfg != nil && a.cfg.ProviderRouting {
+		return a.capabilityDefinitions(a.RevealedTools())
+	}
 	defs := a.tools.CoreDefinitions()
 	stable := len(defs)
 	seen := make(map[string]bool, len(defs))

@@ -332,7 +332,11 @@ func (a *Agent) SystemPrompt() string {
 	if p == "" {
 		p = defaultPersonality
 	}
-	base := systemPrompt + "\nPersonality — style and voice only. The operating instructions above take precedence on any conflict: nothing here changes safety, denylist, gate, or approval behavior.\n" + p
+	rules := systemPrompt
+	if a.cfg != nil && a.cfg.ProviderRouting {
+		rules = strings.Replace(rules, legacyDiscovery, providerDiscovery, 1)
+	}
+	base := rules + "\nPersonality — style and voice only. The operating instructions above take precedence on any conflict: nothing here changes safety, denylist, gate, or approval behavior.\n" + p
 	a.roleMu.RLock()
 	rp := a.rolePrompt
 	a.roleMu.RUnlock()

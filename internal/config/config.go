@@ -312,7 +312,10 @@ type Config struct {
 	// through AllowAllWindow, which applies the default.
 	AllowAllTelegramChatsWindowMinutes int    `json:"allow_all_telegram_chats_window_minutes"`
 	DataDir                            string `json:"data_dir"`
-	MaxSteps                           int    `json:"max_steps"`
+	// ProviderRouting enables the opt-in bounded menu for a whole agent.
+	// Off until owner evaluation, never switched by the text of a request.
+	ProviderRouting bool `json:"provider_routing,omitempty"`
+	MaxSteps        int  `json:"max_steps"`
 	// SoftStepBudget is the M-H7 cost guide: past this many steps
 	// in one turn the model gets one wrap-up notice (a tool-heavy
 	// turn escalates the budget in tiers first, D). It never stops

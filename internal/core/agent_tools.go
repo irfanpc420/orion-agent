@@ -181,6 +181,11 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// gate, hooks, journal, dispatch, and every echo from here.
 	tc.Name = permissions.NormalizeToolName(tc.Name)
 	p.tc = tc
+	if offered, ok := ctx.Value(offeredToolsKey{}).(map[string]bool); ok && !offered[tc.Name] {
+		p.result = tools.TextOnly("unavailable: tool was not offered for this step. Prepare its exact ID before calling it.")
+		p.failed, p.done = true, true
+		return p
+	}
 	// sanitiseReason routes a registry-bypassing error exit's
 	// untrusted text (hook output, gate denial reason, skill/plan
 	// stored-state text, the argument echo) through the same
