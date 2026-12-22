@@ -17,9 +17,8 @@ package messaging
 // A failed final edit degrades to the fresh whole-message send.
 //
 // Residual separate messages (named, not hidden): approval and
-// question cards, the detach ack, media files, and the one
-// capped edit-failure fallback card (final replaces the newest;
-// the stale progress message remains only on that failure path).
+// question cards, the detach ack, media files. A progress retry always
+// targets the same message, including after a failed edit.
 
 import (
 	"context"
@@ -39,12 +38,7 @@ type turnMessage863 struct {
 	mu        sync.Mutex
 	msgID     int64 // 0 until first progress message claimed
 	finalised bool  // first final claimed the message (or failed trying)
-	// htmlEditFailed: last card edit failed, so the next card
-	// "send" (cardSyncer's one capped fallback) creates a fresh
-	// message and reclaims ownership instead of re-editing a
-	// dead message.
-	htmlEditFailed bool
-	onID           func(int64)
+	onID      func(int64)
 }
 
 func newTurnMessage863(g *TelegramGateway, ctx context.Context, chatID int64) *turnMessage863 {
@@ -71,9 +65,9 @@ func (o *turnMessage863) sendHTML(text string) (int64, error) {
 	if o.finalised {
 		return 0, errTurnMessageFinalised863
 	}
-	if o.msgID != 0 && !o.htmlEditFailed {
+	if o.msgID != 0 {
 		if err := o.g.EditMessageText(o.ctx, o.chatID, o.msgID, text); err != nil {
-			o.htmlEditFailed = true
+
 			return 0, err
 		}
 		return o.msgID, nil
@@ -83,7 +77,7 @@ func (o *turnMessage863) sendHTML(text string) (int64, error) {
 		return 0, err
 	}
 	o.msgID = id
-	o.htmlEditFailed = false
+
 	if o.onID != nil {
 		o.onID(id)
 	}
@@ -101,7 +95,7 @@ func (o *turnMessage863) editHTML(_ int64, text string) error {
 		return errTurnMessageFinalised863
 	}
 	err := o.g.EditMessageText(o.ctx, o.chatID, o.msgID, text)
-	o.htmlEditFailed = err != nil
+
 	return err
 }
 

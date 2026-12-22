@@ -230,7 +230,7 @@ func (l *TaskBudgetLedger) Snapshot(taskID string) TaskBudgetSnapshot {
 	return snap
 }
 
-// OutstandingEstimate is the reserved-but-unreconciled estimate
+// OutstandingEstimate is the in-flight or missing-usage estimate
 // total for a task: spend already committed but not yet in any
 // accumulator, for limit checks.
 func (l *TaskBudgetLedger) OutstandingEstimate(taskID string) int {
@@ -245,7 +245,7 @@ func (l *TaskBudgetLedger) OutstandingEstimate(taskID string) int {
 	}
 	total := 0
 	for _, st := range t.legs {
-		if !st.reconciled {
+		if !st.reconciled || st.unknown {
 			total = saturatingAdd(total, st.estimate)
 		}
 	}

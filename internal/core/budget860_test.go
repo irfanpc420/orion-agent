@@ -172,6 +172,9 @@ func TestRunSideCallMetersUnknownAndActual860(t *testing.T) {
 	if snap.Unknown != 1 || snap.Known {
 		t.Errorf("Unknown/Known = %d/%v, want 1/false", snap.Unknown, snap.Known)
 	}
+	if held := a.budgetLedger().OutstandingEstimate(a.currentBudgetTask()); held != model.CountTokens("pick memories") {
+		t.Errorf("unreported side call lost its hold: %d", held)
+	}
 	if snap.ByLeg[BudgetLegSelector] < 350 {
 		t.Errorf("selector leg = %d, want >= 350 (actuals + unknown estimate)", snap.ByLeg[BudgetLegSelector])
 	}

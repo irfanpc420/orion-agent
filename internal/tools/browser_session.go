@@ -1084,10 +1084,10 @@ func connectBiDi(ctx, handlerCtx context.Context, port int, guard *browserGuard,
 	if err := json.Unmarshal(raw, &tree); err != nil || len(tree.Contexts) == 0 {
 		return fail(fmt.Errorf("BiDi reported no browsing contexts (no tab open?)"))
 	}
-	// r875 tabhold875: no model tab selection — the unique tab
-	// already on this action's approved origin is held, else
-	// first tab exactly as before (browser_tabhold875.go).
 	chosen := chooseTab875(tree.Contexts, wantOrigin)
+	if chosen.Context == "" {
+		return fail(errAmbiguousTab)
+	}
 	conn.contextID, conn.url = chosen.Context, chosen.URL
 	// Every session action subscribes the dialog event (r326b):
 	// a dialog raised during any evaluate blocks page JS, and

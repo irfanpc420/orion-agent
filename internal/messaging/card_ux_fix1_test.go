@@ -112,8 +112,8 @@ func TestCardFix1SpacedEditFailuresCapped(t *testing.T) {
 			cards++
 		}
 	}
-	if cards != 2 {
-		t.Fatalf("card sends = %d, want exactly 2 (creation + one capped fallback) under spaced edit failures", cards)
+	if cards != 1 {
+		t.Fatalf("card sends = %d, want exactly one progress message under spaced edit failures", cards)
 	}
 	fake.mu.Lock()
 	editCalls := fake.editCalls
@@ -207,7 +207,7 @@ func TestCardFix1BlockedCardSendDoesNotStallEmit(t *testing.T) {
 	}
 	close(release)
 	waitFor(t, "final reply last after release", func() bool {
-		sent, _, _ := fake.snapshot()
+		sent := fake.visible()
 		return len(sent) > 0 && sent[len(sent)-1].Text == "final after block"
 	})
 }
@@ -252,37 +252,14 @@ func TestCardFix1LeftoverChildOrderingFinalLast(t *testing.T) {
 	defer stopPollStream(t, cancel, errCh)
 
 	waitFor(t, "leftover final last", func() bool {
-		sent, _, _ := fake.snapshot()
+		sent := fake.visible()
 		return len(sent) > 0 && sent[len(sent)-1].Text == "LEFTOVER FINAL"
 	})
-	sent, edits, _ := fake.snapshot()
-	mainIdx, leftoverIdx, cardIdx := -1, -1, -1
-	for i, m := range sent {
-		switch m.Text {
-		case "MAIN FINAL":
-			mainIdx = i
-		case "LEFTOVER FINAL":
-			leftoverIdx = i
-		}
-		if m.ParseMode == "HTML" {
-			cardIdx = i
-		}
+	sent := fake.visible()
+	if len(sent) != 2 || sent[0].Text != "MAIN FINAL" || sent[1].Text != "LEFTOVER FINAL" {
+		t.Fatalf("expected main and leftover in display order, got %+v", sent)
 	}
-	if mainIdx < 0 || leftoverIdx < 0 || mainIdx > leftoverIdx {
-		t.Fatalf("final order wrong: MAIN at %d, LEFTOVER at %d (want main first, leftover last): %+v", mainIdx, leftoverIdx, sent)
-	}
-	if cardIdx > mainIdx {
-		t.Fatalf("card created after main final (card %d, main %d)", cardIdx, mainIdx)
-	}
-	finalCard := ""
-	for _, m := range sent {
-		if m.ParseMode == "HTML" {
-			finalCard = m.Text
-		}
-	}
-	if len(edits) > 0 {
-		finalCard = edits[len(edits)-1].Text
-	}
+	finalCard := fake.lastProgress()
 	if !strings.Contains(finalCard, "↳") || !strings.Contains(finalCard, "grep") {
 		t.Fatalf("final card = %q, want leftover child grep folded in before finals", finalCard)
 	}
@@ -302,8 +279,8 @@ func TestCardFix1LeftoverChildOrderingFinalLast(t *testing.T) {
 }
 
 // Stopped (suppressed reply) with a card: the stopped note is a
-// fresh last message, not an in-place edit buried above the card.
-func TestCardFix1StoppedReplyFreshLastWithCard(t *testing.T) {
+// in place message, not an in-place edit buried above the card.
+func TestCardFix1StoppedReplyInPlaceWithCard(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 85}, Text: "go", From: &TGUser{ID: 85}}},
 	}}
@@ -320,15 +297,15 @@ func TestCardFix1StoppedReplyFreshLastWithCard(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	waitFor(t, "stopped note fresh last", func() bool {
-		sent, _, _ := fake.snapshot()
+	waitFor(t, "stopped note in place", func() bool {
+		sent := fake.visible()
 		return len(sent) > 0 && strings.Contains(sent[len(sent)-1].Text, "(stopped)")
 	})
 }
 
-// Panic with a card: apology is a fresh last message after the
+// Panic with a card: apology is a in place message after the
 // card's final edit, not an in-place edit of the buried stream.
-func TestCardFix1PanicApologyFreshLastWithCard(t *testing.T) {
+func TestCardFix1PanicApologyInPlaceWithCard(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 86}, Text: "go", From: &TGUser{ID: 86}}},
 	}}
@@ -345,15 +322,12 @@ func TestCardFix1PanicApologyFreshLastWithCard(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	waitFor(t, "panic apology fresh last", func() bool {
-		sent, _, _ := fake.snapshot()
+	waitFor(t, "panic apology in place", func() bool {
+		sent := fake.visible()
 		return len(sent) > 0 && strings.Contains(sent[len(sent)-1].Text, "kaboom-cardux")
 	})
 	sent, edits, _ := fake.snapshot()
-	for _, e := range edits {
-		if strings.Contains(e.Text, "kaboom-cardux") {
-			t.Fatalf("panic apology delivered as in-place edit: %q", e.Text)
-		}
+	if len(sent) != 1 || len(edits) == 0 || edits[len(edits)-1].MessageID != sent[0].MsgID {
+		t.Fatal("panic must replace progress in place")
 	}
-	_ = sent
 }

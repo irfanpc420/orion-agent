@@ -70,7 +70,7 @@ func TestTabHold875VerifyReadsUniqueApprovedOriginTab(t *testing.T) {
 	}
 }
 
-func TestTabHold875AmbiguousOrNoMatchKeepsFirstTab(t *testing.T) {
+func TestTabHold875AmbiguousOrNoMatchRefusesNavigation(t *testing.T) {
 	for name, tree := range map[string][]string{
 		"duplicate origin": {"https://example.com/a", "https://example.com/b"},
 		"no match":         {"https://cdn.example/", "https://rebind.example/"},
@@ -81,13 +81,33 @@ func TestTabHold875AmbiguousOrNoMatchKeepsFirstTab(t *testing.T) {
 			tool := sessionTool(f.port(t))
 			_, err := tool.Execute(context.Background(), json.RawMessage(
 				`{"action":"navigate","url":"https://example.com/account"}`))
-			if err != nil {
-				t.Fatalf("navigate: %v", err)
+			if err == nil {
+				t.Fatal("ambiguous target must be refused")
 			}
-			got := tabhold875Contexts(f, "browsingContext.navigate")
-			if len(got) != 1 || got[0] != "ctx-1" {
-				t.Fatalf("navigate contexts = %v, want [ctx-1] first-tab fallback", got)
+			for _, method := range []string{"browsingContext.navigate", "script.evaluate", "input.performActions"} {
+				if got := tabhold875Contexts(f, method); len(got) != 0 {
+					t.Fatalf("unexpected %s on %v", method, got)
+				}
 			}
 		})
+	}
+	t.Run("auto must not relaunch", func(t *testing.T) {
+		f := newFakeBiDi(t)
+		f.treeURLs875 = []string{"https://example.com/a", "https://example.com/b"}
+		tool, err := newBrowserTool(BrowserDeps{SessionEnabled: true, BiDiPort: f.port(t)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool.launchURL = func(context.Context, string) (string, error) { t.Fatal("relaunched ambiguous tab"); return "", nil }
+		_, err = tool.ExecuteResult(context.Background(), json.RawMessage(`{"action":"auto","url":"https://example.com/account"}`))
+		if err == nil || !strings.Contains(err.Error(), errAmbiguousTab.Error()) {
+			t.Fatalf("expected tab refusal, got %v", err)
+		}
+	})
+	if got := chooseTab875(nil, ""); got.Context != "" {
+		t.Fatal("empty tree returned a target")
+	}
+	if got := chooseTab875([]tabContext875{{Context: "a"}, {Context: "b"}}, ""); got.Context != "" {
+		t.Fatal("unbound snapshot selected a tab")
 	}
 }

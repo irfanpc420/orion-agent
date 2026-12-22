@@ -407,6 +407,37 @@ func mustJSONArgsForTest(pairs ...string) string {
 	return b.String()
 }
 
+// visible returns the messages as a user would see them. Edits change
+// text and formatting but must never change order, identity, or count.
+func (f *streamFake) visible() []streamSent {
+	sent, edits, _ := f.snapshot()
+	for _, e := range edits {
+		for i, m := range sent {
+			if m.ChatID == e.ChatID && m.MsgID == e.MessageID {
+				sent[i].Text, sent[i].ParseMode = e.Text, e.ParseMode
+			}
+		}
+	}
+	return sent
+}
+
+// lastProgress is intentionally distinct from the terminal plain edit.
+func (f *streamFake) lastProgress() string {
+	sent, edits, _ := f.snapshot()
+	var card string
+	for _, m := range sent {
+		if m.ParseMode == "HTML" {
+			card = m.Text
+		}
+	}
+	for _, e := range edits {
+		if e.ParseMode == "HTML" {
+			card = e.Text
+		}
+	}
+	return card
+}
+
 // TestPollStreamCardEndToEnd is the fake end-to-end: a scripted turn
 // drives PollStream and the exact final card HTML the fake server
 // received is asserted.
@@ -424,7 +455,7 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 
 	// Wait for the plain reply (the last thing the turn sends).
 	waitFor(t, "final reply", func() bool {
-		sent, _, _ := fake.snapshot()
+		sent := fake.visible()
 		for _, m := range sent {
 			if m.ParseMode == "" && strings.HasPrefix(m.Text, "done: 396") {
 				return true
@@ -456,14 +487,10 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 		t.Fatal("no card message was sent")
 	}
 
-	// The exact final card HTML is the last edit (or the last card send
-	// when no edit happened).
-	finalCard := ""
-	if len(edits) > 0 {
-		finalCard = edits[len(edits)-1].Text
-	} else {
-		finalCard = cardSends[len(cardSends)-1].Text
+	if len(sent) != 1 || len(edits) == 0 || edits[len(edits)-1].MessageID != sent[0].MsgID {
+		t.Fatal("expected one progress message replaced by the final answer")
 	}
+	finalCard := fake.lastProgress()
 	want := "💻 <b>terminal</b> · 5 tools\n" +
 		"🖥 <code>echo hello</code>\n" +
 		"✍️ Writing /home/irfan/bin/pulse.sh\n" +
@@ -474,6 +501,7 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 	}
 
 	// The footer is appended to the plain reply.
+	sent = fake.visible()
 	for _, m := range sent {
 		if m.ParseMode == "" && strings.HasPrefix(m.Text, "done: 396") {
 			if want := "done: 396\n\n— 1,240 tokens"; m.Text != want {
@@ -557,7 +585,7 @@ func TestPollStreamNoToolCallsSendsNoCard(t *testing.T) {
 
 // TestPollStreamEditFailureFallsBackToFreshCard verifies a failed card
 // edit sends a fresh card message and the turn still completes.
-func TestPollStreamEditFailureFallsBackToFreshCard(t *testing.T) {
+func TestPollStreamEditFailureRetriesSameCard(t *testing.T) {
 	fake := &streamFake{
 		failFirstEdit: true,
 		updates: []Update{
@@ -572,7 +600,7 @@ func TestPollStreamEditFailureFallsBackToFreshCard(t *testing.T) {
 	// fast turn into one creation send with the final render, so
 	// no edit would ever fail. Emit, wait past the throttle so
 	// the card exists, emit more — the final flush then edits,
-	// fails, and must fall back to a fresh card.
+	// fails, and must retry on the same message.
 	handler := func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
 		args := mustJSONArgsForTest("command", "echo hello")
 		emit(started("shell_exec", args))
@@ -589,7 +617,7 @@ func TestPollStreamEditFailureFallsBackToFreshCard(t *testing.T) {
 	defer stopPollStream(t, cancel, errCh)
 
 	waitFor(t, "reply after edit failure", func() bool {
-		sent, _, _ := fake.snapshot()
+		sent := fake.visible()
 		for _, m := range sent {
 			if m.ParseMode == "" && strings.HasPrefix(m.Text, "done: 396") {
 				return true
@@ -597,24 +625,13 @@ func TestPollStreamEditFailureFallsBackToFreshCard(t *testing.T) {
 		}
 		return false
 	})
-	sent, _, _ := fake.snapshot()
-	var cardSends []streamSent
-	for _, m := range sent {
-		if m.ParseMode == "HTML" {
-			cardSends = append(cardSends, m)
-		}
+	sent, edits, _ := fake.snapshot()
+	if len(sent) != 1 || len(edits) < 2 || edits[len(edits)-1].MessageID != sent[0].MsgID {
+		t.Fatal("expected a recovered edit and a final on one message")
 	}
-	// One card from creation, one fresh card after the edit failed.
-	if len(cardSends) < 2 {
-		t.Fatalf("card sends = %d, want >= 2 (creation + fallback after edit failure)", len(cardSends))
-	}
-	if cardSends[0].MsgID == cardSends[len(cardSends)-1].MsgID {
-		t.Fatalf("fallback card reused message id %d, want a fresh message", cardSends[0].MsgID)
-	}
-	// The fallback card carries the full final render.
-	last := cardSends[len(cardSends)-1].Text
+	last := fake.lastProgress()
 	if !strings.Contains(last, "🧮 17*23+5") || !strings.Contains(last, "(×2)") {
-		t.Fatalf("fallback card = %q, want the full final render", last)
+		t.Fatalf("recovered progress = %q", last)
 	}
 }
 
@@ -638,7 +655,7 @@ func TestPollStreamHandlerError(t *testing.T) {
 	defer stopPollStream(t, cancel, errCh)
 
 	waitFor(t, "error reply", func() bool {
-		sent, _, _ := fake.snapshot()
+		sent := fake.visible()
 		for _, m := range sent {
 			if strings.Contains(m.Text, "Sorry, I hit an error: kaboom") {
 				return true
@@ -646,20 +663,11 @@ func TestPollStreamHandlerError(t *testing.T) {
 		}
 		return false
 	})
-	sent, edits, _ := fake.snapshot()
-	// Async card sync may coalesce creation+final into one send;
-	// the final card state (last edit, else last card send) must
-	// show the failed marker either way.
-	finalCard := ""
-	if len(edits) > 0 {
-		finalCard = edits[len(edits)-1].Text
-	} else {
-		for _, m := range sent {
-			if m.ParseMode == "HTML" {
-				finalCard = m.Text
-			}
-		}
+	sent := fake.visible()
+	if len(sent) != 1 {
+		t.Fatalf("expected one error message, got %d", len(sent))
 	}
+	finalCard := fake.lastProgress()
 	if finalCard == "" {
 		t.Fatal("no card after handler error; want a final card showing the failed state")
 	}

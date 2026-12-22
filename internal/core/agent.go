@@ -1323,11 +1323,16 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// still fits under budget. Otherwise 50%/75% checkpoint
 		// steering once per tier, and at >=75% screenshot/ground
 		// definitions are withheld (cheapest evidence only).
-		// r418: used is browser work only (main + subagent);
-		// side-channel overhead must not eat this budget
-		// (simpleBrowserUsedSoFar, Atlas a5ba04bd).
+		// Include all spend even when a selector dominates the turn.
 		if step > 0 && (simpleBrowserFlow || turnState.armedBudgetBinds439()) && a.simpleBrowserBudgetActive() { // r434: armed legs undone keep 25k even after a failed complex latch
 			used := a.simpleBrowserUsedSoFar(usage)
+			// Do not buy another prompt to explain that a side-heavy task
+			// has hit its limit. The renderer can use the evidence already in hand.
+			if a.sideChannelUsageSoFar().TotalTokens > 0 && lastPromptTokens > 0 && saturatingAdd(used, lastPromptTokens) >= simpleBrowserBudgetTokens {
+				cerr := &TurnCeilingError{Ceiling: simpleBrowserBudgetTokens, Used: used, Messages: append([]model.Message(nil), messages...)}
+				finishTurn(cerr)
+				return "", cerr
+			}
 			switch {
 			case used >= simpleBrowserBudgetTokens && (turnState.cf.chainDone || deterministicVerifyFinal862(ctx, messages) != "" || (simpleBrowserFlow && detfinalSimpleOK459 && !turnState.armedUndone434() && deterministicChainFinal454(messages) != "")):
 				// r439 passcap: legs already done (a synth leg may
@@ -1352,7 +1357,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 					Used:     used,
 					Messages: append([]model.Message(nil), messages...),
 				}
-				a.logf("step %d: simple browser budget: %d used >= %d (side %d excluded, r418); stopping before further spend", step+1, used, simpleBrowserBudgetTokens, a.sideChannelUsageSoFar().TotalTokens)
+				a.logf("step %d: simple browser budget: %d used >= %d (side %d included); stopping before further spend", step+1, used, simpleBrowserBudgetTokens, a.sideChannelUsageSoFar().TotalTokens)
 				finishTurn(cerr)
 				return "", cerr
 			case lastPromptTokens > 0 && saturatingAdd(used, saturatingAdd(lastPromptTokens, lastPromptTokens)) >= simpleBrowserBudgetTokens:

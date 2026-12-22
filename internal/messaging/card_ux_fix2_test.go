@@ -26,7 +26,7 @@ import (
 // leftover run); the main final then sent fresh AFTER the
 // leftover's message and the leftover final edited in place
 // ABOVE it: send order right, visual order wrong. With leftovers
-// present every final must land fresh, in order.
+// present the first message must end as the main final, followed by the leftover.
 func TestCardFix2NoCardStreamedLeftoverVisualOrder(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 91}, Text: "main", From: &TGUser{ID: 91}}},
@@ -61,25 +61,13 @@ func TestCardFix2NoCardStreamedLeftoverVisualOrder(t *testing.T) {
 		sent, _, _ := fake.snapshot()
 		return len(sent) > 0 && sent[len(sent)-1].Text == "LEFTOVER FINAL"
 	})
-	sent, edits, _ := fake.snapshot()
-	mainIdx, leftoverIdx := -1, -1
-	for i, m := range sent {
+	sent := fake.visible()
+	if len(sent) != 2 || sent[0].Text != "MAIN FINAL" || sent[1].Text != "LEFTOVER FINAL" {
+		t.Fatalf("expected exactly two final messages in order, got %+v", sent)
+	}
+	for _, m := range sent {
 		if m.ParseMode == "HTML" {
-			t.Fatalf("card created in a no-tool turn: %+v", sent)
-		}
-		switch m.Text {
-		case "MAIN FINAL":
-			mainIdx = i
-		case "LEFTOVER FINAL":
-			leftoverIdx = i
-		}
-	}
-	if mainIdx < 0 || leftoverIdx < 0 || mainIdx > leftoverIdx {
-		t.Fatalf("visual order wrong: MAIN at %d, LEFTOVER at %d in sent: %+v", mainIdx, leftoverIdx, sent)
-	}
-	for _, e := range edits {
-		if strings.Contains(e.Text, "LEFTOVER FINAL") || strings.Contains(e.Text, "MAIN FINAL") {
-			t.Fatalf("final delivered as in-place edit (does not move the message): %q", e.Text)
+			t.Fatal("unexpected progress card")
 		}
 	}
 }
@@ -138,7 +126,7 @@ func TestCardFix2PanicInLeftoverKeepsReplies(t *testing.T) {
 		return false
 	})
 	time.Sleep(150 * time.Millisecond) // let any trailing sends land
-	sent, _, _ := fake.snapshot()
+	sent := fake.visible()
 	idx := map[string]int{"MAIN FINAL": -1, "LEFTOVER1 FINAL": -1, "kaboom-leftover": -1}
 	for i, m := range sent {
 		for k := range idx {

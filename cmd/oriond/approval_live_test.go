@@ -312,7 +312,7 @@ func TestApprovalCallbackLiveShape(t *testing.T) {
 	// 25s gate window ends.
 	replied := false
 	waitFor("approved reply", func() bool {
-		for _, s := range fake.sent {
+		for _, s := range visibleReplies(fake.sent, fake.edits) {
 			if s.ChatID == ownerID && s.Keyboard == "" && strings.HasPrefix(s.Text, "done") {
 				replied = true
 				return true
@@ -492,7 +492,7 @@ func TestApprovalCallbackWhileTurnSlotsFull(t *testing.T) {
 	// even though every turn slot is held.
 	replied := false
 	waitFor("approved reply", func() bool {
-		for _, s := range fake.sent {
+		for _, s := range visibleReplies(fake.sent, fake.edits) {
 			if s.ChatID == ownerID && s.Keyboard == "" && strings.HasPrefix(s.Text, "done") {
 				replied = true
 				return true
@@ -670,7 +670,7 @@ func TestApprovalCardExpiresOnTimeout(t *testing.T) {
 	// The turn still completes (the model is told the call timed
 	// out and answers), and nobody tapped anything.
 	waitFor("reply after timeout", func() bool {
-		for _, s := range fake.sent {
+		for _, s := range visibleReplies(fake.sent, fake.edits) {
 			if s.ChatID == ownerID && s.Keyboard == "" && strings.HasPrefix(s.Text, "done") {
 				return true
 			}

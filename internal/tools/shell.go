@@ -308,8 +308,7 @@ const (
 //
 // Full access (P0-7, r215) is the owner's explicit main-user
 // mode: shell_exec/code_exec get the owner's session environment
-// (scrubEnvMode) — SSH_AUTH_SOCK, GPG_AGENT_INFO and session vars
-// exactly as the owner's terminal has them. Secret-named and
+// (scrubEnvMode), excluding credential agents. Secret-named and
 // secret-shaped variables still drop in full (egress852, P0
 // finding 4): a model-driven shell can exfiltrate its environment
 // over the network before output redaction ever sees it, so
@@ -862,6 +861,9 @@ func scrubEnvModeKeep(mode accessmode.Mode, keep map[string]bool, verbatimFull b
 	for _, kv := range os.Environ() {
 		key, value, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(key)
+		if upper == "GPG_AGENT_INFO" || upper == "SSH_AUTH_SOCK" {
+			continue
+		}
 		if !mode.Full() && ((scrubExactEnvNames[upper] && !keep[upper]) || scrubEnvNamePrefix(upper)) {
 			continue
 		}

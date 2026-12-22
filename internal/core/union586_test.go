@@ -44,12 +44,12 @@ func TestUnion586AgentWiringPin(t *testing.T) {
 		"turnState.armMediaChain583(input)",
 		"mediaControlSteer581 := !mediaSteer580 && a.preRevealMediaControl581(input)",
 		"if browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 {",
-		"if appLaunchSteer582 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {",
+		"if appLaunchSteer582 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {",
 		"winCloseSteer585 := a.preRevealWinClose585(input)",
-		"if winCloseSteer585 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 {",
+		"if winCloseSteer585 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 {",
 		"appInputSteer588 := a.preRevealAppInput588(input)",
-		"if appInputSteer588 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 {",
-		"if a.preRevealComputerUse561(input) && !browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 && !turnState.shot549.armed {",
+		"if appInputSteer588 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 {",
+		"if a.preRevealComputerUse561(input) && !dlOpenSteer865 && !browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 && !brightSteer894 && !turnState.shot549.armed {",
 	} {
 		if n := strings.Count(s, want); n != 1 {
 			t.Errorf("agent.go has %d of %q, want exactly 1 (leg dropped/duplicated?)", n, want)
