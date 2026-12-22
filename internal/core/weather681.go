@@ -110,6 +110,18 @@ func (s *toolTurnState) weatherDayIndex681() int {
 // a known place, or "" when the place has no coordinates
 // (search lane). forecast_days covers exactly the asked day.
 func (s *toolTurnState) weatherAPIURL681() string {
+	// r864 wxwknd864: no single daily index is "the weekend";
+	// dayIndex fell through to 0, quoting today's numbers
+	// under the সপ্তাহান্তে label. Weekend asks take the one
+	// lean web_search instead (query carries "weekend",
+	// evidence day-class weekend enforced by weather691/699).
+	// r876 wxweekday876: same for a named weekday — no daily
+	// index is "Friday" without date math, so weekday asks
+	// take the lean search lane too.
+	if s.wx663.dayQuery != "" && s.wx663.dayQuery != "day after tomorrow" &&
+		s.wx663.dayQuery != "next week" {
+		return ""
+	}
 	c, ok := weatherCoords681[s.wx663.location]
 	if !ok {
 		return ""
@@ -209,6 +221,12 @@ func (s *toolTurnState) weatherAPIFinal681(result string) (string, bool) {
 			dayLabel = "আজ "
 		}
 		dayLabel += "বিকেলে "
+	}
+	if s.wx663.partLabel != "" {
+		if !s.wx663.tomorrow && s.wx663.dayLabel == "" {
+			dayLabel = "আজ "
+		}
+		dayLabel += s.wx663.partLabel
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "🌦️ %s%s-এর আবহাওয়া (Open-Meteo, সর্বশেষ তথ্য):", dayLabel, s.wx663.location)

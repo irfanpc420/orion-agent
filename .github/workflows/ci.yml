@@ -363,6 +363,82 @@
 # carry range-valid only -- named follow-up legs.
 # ci_workflow_test.go guards every block and executes
 # each guard line.
+# P0 (citarget842, maketarget840/insttarget841 mirror):
+# Makefile and install.sh pin GOOS/GOARCH, but this
+# workflow pinned neither (only env block: race
+# CGO_ENABLED), so an env GOOS/GOARCH reshaped every go
+# gate to a foreign target. Probe on main a0c7578f: a
+# broken linux/amd64-tagged file is red native yet
+# GOARCH=arm64 / GOOS=darwin build and vet pass green
+# (tagged file excluded; cross test red/by-design, exec
+# format error); on this tree GOOS=darwin/windows swaps
+# internal/tools spawnlimit_linux.go (real prlimit leg)
+# for the spawnlimit_other.go stub, certifying the stub.
+# Empty GOOS/GOARCH does not override a GOENV file and
+# GOENV is not pinned here, so the workflow-level env
+# pins explicit linux/amd64 (pinned ubuntu-24.04 x64
+# runner; fail-closed if the runner arch changes).
+# Residual: GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK mirrors.
+# ci_workflow_test.go guards the pin and its override
+# seams (job/step env, run-script assignment, GITHUB_ENV).
+# P0 (cigoenv843, makegoflags834/gotoolchain838 +
+# install.sh 835/839 mirror): Makefile and install.sh
+# pin GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK, but this
+# workflow pinned none of the four (only env block:
+# race CGO_ENABLED), so an env value reaching the
+# workflow reshaped every go gate. Probe on main
+# a917ffaf (real go1.27.4): GOFLAGS=-skip=<failing
+# test> and GOFLAGS=-overlay=<json> replacing the
+# failing test file both turned a red suite
+# false-green; a GOENV file carrying GOFLAGS=-skip won
+# over empty env GOFLAGS, GOENV=off plus empty GOFLAGS
+# restored red; GOTOOLCHAIN=go1.27.5+path with a forged
+# go1.27.5 first on PATH made the real go tool exec
+# the forged binary for go test, green with forged
+# output, while GOTOOLCHAIN=local restored red; a
+# go.work replace swapping a dependency for a clean
+# copy turned a failing test green, GOWORK=off
+# restored red (zero-dependency tree: workspace
+# reshape is red/by-design today, pin closes the
+# hermeticity debt, Makefile 838 rationale). The
+# workflow-level env pins the same four values as
+# Makefile/install.sh for every job; GOTOOLCHAIN=local
+# only forbids switching away from the setup-go
+# toolchain (go-version-file: go.mod), a too-old
+# installed go fails closed red. Union note:
+# citarget842 adds GOOS/GOARCH lines to this same
+# single env block. Residual: forged go first on PATH
+# / setup-go itself (operator seam); GOENV-reliant
+# runners fail closed red, never green.
+# ci_workflow_test.go guards the pin and its override
+# seams (job/step env, run-script assignment,
+# GITHUB_ENV).
+# P0 (cigoroot847, makegoroot845/instgoroot846 mirror):
+# Makefile and install.sh pin GOROOT empty so go
+# resolves its baked-in root, but this workflow pinned
+# no GOROOT. Probe on main f6af74b1: the GOENV-file
+# leg is already dead (GOENV=off pinned above) and a
+# forged runner/workflow-env GOROOT does not reach the
+# go steps -- every job runs checkout, then setup-go,
+# then the go step, and setup-go exports GOROOT via
+# GITHUB_ENV, which overrides workflow/job env for
+# later steps. That precedence also makes a
+# workflow-env GOROOT: "" pin dead: setup-go's export
+# would overwrite it before every go invocation. The
+# genuine residual is that each go invocation still
+# trusts the setup-go-exported GOROOT env value
+# instead of the binary's baked-in root (a planted
+# root supplies std/pkg/tool, 845 probe). Step-level
+# env beats GITHUB_ENV, so each go run step pins
+# GOROOT: "" (empty = baked-in root; GOENV=off above
+# stops a GOENV file refilling it, since empty env
+# GOROOT alone loses to a GOENV-file GOROOT).
+# Residual: setup-go itself / forged go on PATH
+# (operator/supply-chain seam); GOROOT-reliant runners
+# fail closed red, never green.
+# ci_workflow_test.go guards every step pin and its
+# override seams (workflow/job env, run-script
+# assignment, GITHUB_ENV).
 name: CI
 
 on:
@@ -371,6 +447,14 @@ on:
 
 permissions:
   contents: read
+
+env:
+  GOOS: linux
+  GOARCH: amd64
+  GOFLAGS: ""
+  GOENV: "off"
+  GOTOOLCHAIN: local
+  GOWORK: "off"
 
 jobs:
   format:
@@ -385,6 +469,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: gofmt
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac
@@ -442,6 +528,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: go vet
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac
@@ -492,6 +580,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: go build
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac
@@ -542,6 +632,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: go test
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac
@@ -606,6 +698,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: go test -race
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac
@@ -668,6 +762,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: govulncheck
+        env:
+          GOROOT: ""
         run: |
           set +e
           perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case "$perm" in ''|????????w[!t]*) echo "harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)"; exit 1;; esac

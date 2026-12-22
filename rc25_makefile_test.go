@@ -1375,9 +1375,9 @@ func TestMakefileInventoryProvenanceSubstitution(t *testing.T) {
 		"\techo \"- toolchain: $$toolchain\"; \\":       7,
 		"\techo \"- checked (UTC): $$checked\"; \\":     6,
 		"\techo \"- scanned (UTC): $$scanned\"; \\":     1,
-		"	printf '%s' \"$$toolchain\" | grep -Eq '^go version (go[0-9]+\\.[0-9]+(\\.[0-9]+)?([a-z]+[0-9]*)?|devel go[0-9]+\\.[0-9]+-[0-9a-f]+) [a-z0-9]+/[a-z0-9]+$$' || exit 1; \\":           7,
-		"\t[ \"$${#checked}\" -eq 20 ] && printf '%s' \"$$checked\" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$$' || exit 1; \\": 6,
-		"\t[ \"$${#scanned}\" -eq 20 ] && printf '%s' \"$$scanned\" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$$' || exit 1; \\": 1,
+		"	printf '%s' \"$$toolchain\" | grep -Eq '^go version (go[0-9]+\\.[0-9]+(\\.[0-9]+)?([a-z]+[0-9]*)?|devel go[0-9]+\\.[0-9]+-[0-9a-f]+) [a-z0-9]+/[a-z0-9]+$$' || exit 1; \\":                                                                                                                                                                                                                         7,
+		"\t[ \"$${#checked}\" -eq 20 ] && printf '%s' \"$$checked\" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$$' && printf '%s' \"$$checked\" | awk -F'[-T:]' '{y=$$1+0;m=$$2+0;d=$$3+0;if(y<1)exit 1;if(m==4||m==6||m==9||m==11){if(d>30)exit 1}else if(m==2){leap=(y%4==0&&(y%100!=0||y%400==0));if(d>(leap?29:28))exit 1}}' || exit 1; \\": 6,
+		"\t[ \"$${#scanned}\" -eq 20 ] && printf '%s' \"$$scanned\" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$$' && printf '%s' \"$$scanned\" | awk -F'[-T:]' '{y=$$1+0;m=$$2+0;d=$$3+0;if(y<1)exit 1;if(m==4||m==6||m==9||m==11){if(d>30)exit 1}else if(m==2){leap=(y%4==0&&(y%100!=0||y%400==0));if(d>(leap?29:28))exit 1}}' || exit 1; \\": 1,
 		"\tcommit=$$(git rev-parse HEAD 2>/dev/null || echo unknown); \\":                                             7,
 		"\tcase \"$$commit\" in *[!0-9a-f]*) commit=unknown;; esac; [ \"$${#commit}\" -eq 40 ] || commit=unknown; \\": 7,
 		"\techo \"- commit: $$commit\"; \\":                                                                           7,
@@ -2653,6 +2653,8 @@ func TestMakefileDateGuardCalendarValid(t *testing.T) {
 		{"year 0000 date", "echo 0000-01-01T00:00:00Z", false, "unknown"},
 		{"leap feb 29 date", "echo 2024-02-29T04:55:00Z", true, "2024-02-29T04:55:00Z"},
 		{"genuine date", "echo 2026-12-22T04:55:00Z", true, "2026-12-22T04:55:00Z"},
+		{"absent date exit1", "exit 1", false, "unknown"},
+		{"absent date empty exit0", "exit 0", false, "unknown"},
 	} {
 		dir := t.TempDir()
 		makefile := filepath.Join(dir, "Makefile")
@@ -2689,6 +2691,19 @@ func TestMakefileDateGuardCalendarValid(t *testing.T) {
 		}
 		if !tc.wantOK && code == 0 {
 			t.Errorf("%s: make vulncheck exit 0, want nonzero (impossible timestamp provenance published green) (P0 makedatecal821):\n%s", tc.name, out)
+		}
+		// P1 finding 10 (makedate857): exit status alone does not
+		// prove the generated manifest. Valid/leap dates must be
+		// published as the scanned provenance; invalid/absent
+		// provenance must publish no scanned line at all
+		// (fail-closed before the echo), never a fake timestamp.
+		manifest, _ := os.ReadFile(filepath.Join(dir, "vuln-inventory.md"))
+		if tc.wantOK {
+			if want := "- scanned (UTC): " + tc.wantDate + "\n"; !strings.Contains(string(manifest), want) {
+				t.Errorf("%s: vuln-inventory.md lacks %q (P1 makedate857):\n%s", tc.name, want, manifest)
+			}
+		} else if strings.Contains(string(manifest), "- scanned (UTC):") {
+			t.Errorf("%s: vuln-inventory.md publishes scanned provenance for invalid/absent date (P1 makedate857):\n%s", tc.name, manifest)
 		}
 		out, code = run("version")
 		if code != 0 {
@@ -2925,17 +2940,21 @@ func TestMakefileReleaseOverrideNeverFalseGreen(t *testing.T) {
 	}
 	t.Run("ldflags and version pkg override ignored", func(t *testing.T) {
 		dir, makefile := setup(t)
-		out, code := run(t, dir, makefile, "-n", "build",
+		// makeflags844: dry-run is refused fail-closed, so
+		// inspect the derived LDFLAGS via an --eval probe
+		// target instead of `make -n build`.
+		out, code := run(t, dir, makefile,
+			"--eval", `probe832:;@echo "LDFLAGS=[$(LDFLAGS)] VERSION_PKG=[$(VERSION_PKG)]"`,
 			"LDFLAGS=-X github.com/irfan/orion/internal/version.Version=9.9.9-fake",
-			"VERSION_PKG=evil.example/pkg", "DATE=2026-12-21T20:08:44Z")
+			"VERSION_PKG=evil.example/pkg", "DATE=2026-12-21T20:08:44Z", "probe832")
 		if code != 0 {
-			t.Fatalf("make -n build exit %d, want 0:\n%s", code, out)
+			t.Fatalf("make probe832 exit %d, want 0:\n%s", code, out)
 		}
 		if strings.Contains(out, "9.9.9-fake") || strings.Contains(out, "evil.example") {
-			t.Errorf("make -n build honoured LDFLAGS/VERSION_PKG override, fake provenance baked green (P0 makerelovr832):\n%s", out)
+			t.Errorf("make probe832 honoured LDFLAGS/VERSION_PKG override, fake provenance baked green (P0 makerelovr832):\n%s", out)
 		}
 		if !strings.Contains(out, "-X github.com/irfan/orion/internal/version.Commit=d85f458a") {
-			t.Errorf("make -n build lacks derived ldflags provenance (P0 makerelovr832):\n%s", out)
+			t.Errorf("make probe832 lacks derived ldflags provenance (P0 makerelovr832):\n%s", out)
 		}
 	})
 	for _, tc := range []struct {
@@ -3352,6 +3371,227 @@ func TestMakefileGoosGoarchNeverFalseGreen(t *testing.T) {
 			}
 			if string(out) != want {
 				t.Errorf("recipe env %q, want %q, forged GOOS/GOARCH reaches go tool green (P0 maketarget840)", out, want)
+			}
+		})
+	}
+}
+
+// P0 (makeflags844): MAKEFLAGS/GNUMAKEFLAGS reached make
+// itself before any hermetic pin. Probe on main d8a840ec:
+// MAKEFLAGS=-n make build exited 0 with bin/ never
+// created; -i ran a failing recipe and ignored its
+// failure (exit 0); -t skipped it (exit 0). Every gate
+// could be certified green by environment alone. The
+// Makefile now refuses the n/i/t/q short-flag cluster at
+// parse time; legitimate flags (-j) still run.
+func TestMakefileMakeflagsNeverFalseGreen(t *testing.T) {
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	setup := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		makefile := filepath.Join(dir, "Makefile")
+		if err := os.WriteFile(makefile, raw, 0o644); err != nil {
+			t.Fatalf("copy Makefile: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "internal", "version"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "internal", "version", "version.go"), []byte("package version\n\nvar Version = \"0.2.0-rc25\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitStub := "#!/bin/sh\ncase \"$1\" in\nrev-parse) echo d85f458a ;;\n*) exit 1 ;;\nesac\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitStub), 0o755); err != nil {
+			t.Fatalf("write stub git: %v", err)
+		}
+		return dir, makefile
+	}
+	// probe844 is a failing recipe: honest make runs it and
+	// exits nonzero with the marker on its own line.
+	const probe = `probe844:;@echo PROBE844-RAN; exit 1`
+	for _, tc := range []struct {
+		name   string
+		env    []string
+		args   []string
+		refuse bool
+	}{
+		{"clean env recipe runs and fails honest", nil, nil, false},
+		{"env MAKEFLAGS dry-run refused", []string{"MAKEFLAGS=-n"}, nil, true},
+		{"env MAKEFLAGS ignore-errors refused", []string{"MAKEFLAGS=-i"}, nil, true},
+		{"env MAKEFLAGS touch refused", []string{"MAKEFLAGS=-t"}, nil, true},
+		{"env MAKEFLAGS cluster refused", []string{"MAKEFLAGS=-kn"}, nil, true},
+		{"env MAKEFLAGS long ignore-errors refused", []string{"MAKEFLAGS=--ignore-errors"}, nil, true},
+		{"env GNUMAKEFLAGS dry-run refused", []string{"GNUMAKEFLAGS=-n"}, nil, true},
+		{"command-line dry-run refused", nil, []string{"-n"}, true},
+		{"env MAKEFLAGS jobs still runs", []string{"MAKEFLAGS=-j2"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, makefile := setup(t)
+			args := append([]string{"-f", makefile, "--eval", probe}, tc.args...)
+			args = append(args, "probe844")
+			cmd := exec.Command("make", args...)
+			cmd.Dir = dir
+			env := []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "HOME=" + dir}
+			for _, e := range os.Environ() {
+				if strings.HasPrefix(e, "MAKEFLAGS=") || strings.HasPrefix(e, "GNUMAKEFLAGS=") ||
+					strings.HasPrefix(e, "PATH=") || strings.HasPrefix(e, "HOME=") {
+					continue
+				}
+				env = append(env, e)
+			}
+			cmd.Env = append(env, tc.env...)
+			out, runErr := cmd.CombinedOutput()
+			code := 0
+			if runErr != nil {
+				if exitErr, ok := runErr.(*exec.ExitError); ok {
+					code = exitErr.ExitCode()
+				} else {
+					t.Fatalf("run make %v: %v", args, runErr)
+				}
+			}
+			ran := strings.Contains(string(out), "\nPROBE844-RAN\n") ||
+				strings.HasPrefix(string(out), "PROBE844-RAN\n")
+			if code == 0 {
+				t.Errorf("make probe844 exit 0, failing recipe certified green (P0 makeflags844):\n%s", out)
+			}
+			if tc.refuse {
+				if ran {
+					t.Errorf("make probe844 recipe ran despite refused flags (P0 makeflags844):\n%s", out)
+				}
+				if !strings.Contains(string(out), "makeflags844") {
+					t.Errorf("make probe844 refusal lacks makeflags844 guard message:\n%s", out)
+				}
+			} else if !ran {
+				t.Errorf("make probe844 recipe did not run, legitimate flags broken (P0 makeflags844):\n%s", out)
+			}
+		})
+	}
+}
+
+// P0 (makegoroot845, makeflags844 residual): GOFLAGS/GOENV/
+// GOTOOLCHAIN/GOWORK/GOOS/GOARCH are pinned, but GOROOT
+// still reached the go tool itself. Probe on main d8a840ec
+// (real go1.27.4, scratch module): GOROOT=<forged> go env
+// GOROOT reported the forged root and go build resolved
+// std under it (package fmt is not in std
+// (<forged>/src/fmt)), so a planted forged root (patched
+// stdlib/pkg/tool) is what every gate compiles and tests
+// with while provenance prints the resolved go version.
+// Stub-go env-recording on the main Makefile: env GOROOT
+// reached the recipe shell and all 4 parse-time go version
+// shells; command-line make GOROOT= reached the recipe.
+// Empty GOROOT resolves to the go binary's baked-in root
+// (go env verified), but a GOENV-file GOROOT beats empty
+// env GOROOT, so the pin depends on the already-pinned
+// GOENV=off and the parse-time shells (which inherit
+// make's original environment) carry both explicitly.
+// The Makefile now pins override GOROOT empty, exported,
+// ahead of the GO-resolution shells. Residual: install.sh
+// + ci.yml mirrors; forged go on PATH / explicit GO=
+// (operator seam); GOROOT-reliant hosts (go binary moved
+// from its baked root) fail closed red, never green.
+func TestMakefileGorootNeverFalseGreen(t *testing.T) {
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	setup := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		makefile := filepath.Join(dir, "Makefile")
+		if err := os.WriteFile(makefile, raw, 0o644); err != nil {
+			t.Fatalf("copy Makefile: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "internal", "version"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "internal", "version", "version.go"), []byte("package version\n\nvar Version = \"0.2.0-rc25\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitStub := "#!/bin/sh\ncase \"$1\" in\nrev-parse) echo d85f458a ;;\n*) exit 1 ;;\nesac\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitStub), 0o755); err != nil {
+			t.Fatalf("write stub git: %v", err)
+		}
+		// Stub go: log the GOROOT/GOENV every invocation
+		// (parse-time go version shells) was made with.
+		log := filepath.Join(dir, "go-env.log")
+		goStub := "#!/bin/sh\necho \"GOROOT=[${GOROOT-unset}] GOENV=[${GOENV-unset}]\" >> \"" + log + "\"\necho \"go version go1.27.4 linux/amd64\"\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "go"), []byte(goStub), 0o755); err != nil {
+			t.Fatalf("write stub go: %v", err)
+		}
+		return dir, makefile, log
+	}
+	// probe845 prints the recipe-shell GOROOT/GOENV the go
+	// tool would inherit; want is the hermetic pair (empty
+	// GOROOT = baked-in root, GOENV=off closes the file
+	// source) in every case, for the recipe and for every
+	// parse-time stub-go invocation.
+	const probe = `probe845:;@echo "GOROOT=[$${GOROOT-unset}] GOENV=[$${GOENV-unset}]"`
+	const want = "GOROOT=[] GOENV=[off]\n"
+	const wantLog = "GOROOT=[] GOENV=[off]"
+	for _, tc := range []struct {
+		name  string
+		env   []string
+		args  []string
+		goenv bool
+	}{
+		{"clean env hermetic", nil, nil, false},
+		{"env GOROOT forged root", []string{"GOROOT=/tmp/evil-goroot845"}, nil, false},
+		{"command-line GOROOT forged root", nil,
+			[]string{"GOROOT=/tmp/evil-goroot845"}, false},
+		{"env GOENV file GOROOT forged root", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, makefile, log := setup(t)
+			args := append([]string{"-f", makefile, "--eval", probe}, tc.args...)
+			args = append(args, "probe845")
+			cmd := exec.Command("make", args...)
+			cmd.Dir = dir
+			env := []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "HOME=" + dir}
+			for _, e := range os.Environ() {
+				if strings.HasPrefix(e, "GOROOT=") || strings.HasPrefix(e, "GOENV=") ||
+					strings.HasPrefix(e, "PATH=") || strings.HasPrefix(e, "HOME=") {
+					continue
+				}
+				env = append(env, e)
+			}
+			cmd.Env = append(env, tc.env...)
+			if tc.goenv {
+				goenvFile := filepath.Join(dir, "goenv")
+				if err := os.WriteFile(goenvFile, []byte("GOROOT=/tmp/evil-goroot845\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Env = append(cmd.Env, "GOENV="+goenvFile)
+			}
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("make probe845: %v\n%s", runErr, out)
+			}
+			if string(out) != want {
+				t.Errorf("recipe env %q, want %q, forged GOROOT reaches go tool green (P0 makegoroot845)", out, want)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatalf("read stub go env log: %v\n%s", err, out)
+			}
+			lines := strings.Split(strings.TrimSpace(string(got)), "\n")
+			if len(lines) != 4 {
+				t.Fatalf("stub go invoked %d times, want 4 parse-time go version shells\nlog: %s\n%s", len(lines), got, out)
+			}
+			for _, line := range lines {
+				if line != wantLog {
+					t.Errorf("parse-time go invoked with %q, want %q (P0 makegoroot845)", line, wantLog)
+				}
 			}
 		})
 	}

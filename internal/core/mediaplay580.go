@@ -33,6 +33,8 @@ import (
 var (
 	mediaNoun580 = regexp.MustCompile(`\b(?:gan|song|songs|music|video)\b`)
 	mediaVerb580 = regexp.MustCompile(`\b(?:chalao|chalaw|bajao|bajaw|lagao|shunao|shonaw|play)\b`)
+	// r874: roman listen-ask verbs (want-to-listen / will-listen).
+	mediaListen874 = regexp.MustCompile(`\b(?:shunte\s+chai|shunbo|shunmu)\b`)
 )
 
 // r672 media672: negation/how/mention/multi-intent guard.
@@ -103,8 +105,21 @@ func mediaPlayIntent580(input string) bool {
 	if containsAny379(s, "lyrics", "লিরিক") || mediaDisarm672(s, true) {
 		return false
 	}
-	verb := mediaVerb580.MatchString(s) ||
-		containsAny379(s, "চালাও", "বাজাও", "লাগাও", "শোনাও", "প্লে কর")
+	// r887 mediaspeed887: a playback-speed follow-up with a
+	// play verb ("video ta 1.5x speed e chalao") is a control
+	// turn on the playing media, not a new play — disarm so
+	// the deterministic chain never restart-searches the
+	// speed words and the control steer owns the turn.
+	if mediaSpeedArm887(s) {
+		return false
+	}
+	// r874 medialisten874: the natural listen ask ("gan shunte
+	// chai", "গান শুনতে চাই", "gan shunbo") carried no play verb
+	// and never armed. Negation ("shunte chai na" / "শুনতে চাই
+	// না") is already disarmed above; how/multi guards apply.
+	verb := mediaVerb580.MatchString(s) || mediaListen874.MatchString(s) ||
+		containsAny379(s, "চালাও", "বাজাও", "লাগাও", "শোনাও", "প্লে কর",
+			"শুনতে চাই", "শুনবো", "শুনব")
 	if !verb {
 		return false
 	}
@@ -113,9 +128,39 @@ func mediaPlayIntent580(input string) bool {
 		return true
 	}
 	// "youtube e eta chalao" — platform plus play verb is
-	// enough even with no media noun.
-	return strings.Contains(s, "youtube") || strings.Contains(s, "ইউটিউব")
+	// enough even with no media noun. r878: Spotify is the
+	// same platform class ("spotify e eta chalao").
+	return strings.Contains(s, "youtube") || strings.Contains(s, "ইউটিউব") ||
+		mediaSpotify878(s)
 }
+
+// r878 spotifyplay878: explicit Spotify mention. The media
+// lane's platform model was YouTube-only, so "spotify e ekta
+// bangla gan chalao" armed the deterministic YouTube chain
+// (query even searched "spotify bangla") and rode the YouTube
+// steer — the turn could end with a YouTube verdict for a
+// Spotify ask. Spotify asks keep the pre-reveal, disarm the
+// chain (mediachain583.go) and ride the Spotify steer below.
+// Pure core (regexp/strings only — Windows-ready).
+var mediaSpotifyWord878 = regexp.MustCompile(`\bspotify\b`)
+
+func mediaSpotify878(input string) bool {
+	s := strings.ToLower(input)
+	return mediaSpotifyWord878.MatchString(s) ||
+		strings.Contains(s, "স্পটিফাই")
+}
+
+// mediaPlaySteer878 picks the first-action steer for a
+// media-play turn: Spotify asks get the Spotify steer, every
+// other ask keeps the r580 YouTube steer byte-identical.
+func mediaPlaySteer878(input string) string {
+	if mediaSpotify878(input) {
+		return mediaPlaySpotifySteer878
+	}
+	return mediaPlayFirstActionSteer580
+}
+
+const mediaPlaySpotifySteer878 = "Media task (Spotify): the browser, launch, ground and input tools are already available — do not tool_search for them, do not invoke a skill for this, and do not probe or start programs with shell_exec or search with web_search first. The owner asked for Spotify, not YouTube: make your first tool call ONE browser navigate to Spotify search for the requested song, then snapshot and click the matching track's play control. Verify the track title/artist and that playback actually started before answering; if Spotify asks to log in, follow the account/login path instead of switching to YouTube. If the browser path is unavailable, launch the browser/app, ground to see its elements, then input snapshot click/type on what ground showed."
 
 // mediaPlayFirstActionSteer580 rides after the history on a
 // media-play turn only. It names the exact first move (browser

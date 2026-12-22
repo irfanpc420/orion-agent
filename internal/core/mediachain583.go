@@ -51,6 +51,9 @@ var mediaStop583 = map[string]bool{
 	"bajaw": true, "lagao": true, "shunao": true, "shonaw": true,
 	"play": true, "youtube": true, "e": true, "te": true,
 	"on": true, "in": true, "ta": true, "ti": true,
+	// r874 medialisten874: listen-ask filler never searches.
+	"ami": true, "shunte": true, "chai": true, "shunbo": true,
+	"shunmu": true,
 }
 
 // mediaQuery583 derives the YouTube search query from the owner's
@@ -60,7 +63,9 @@ var mediaStop583 = map[string]bool{
 func mediaQuery583(input string) string {
 	s := strings.ToLower(input)
 	for _, bn := range []string{"একটা", "একটি", "গান", "মিউজিক", "ভিডিও",
-		"চালাও", "বাজাও", "লাগাও", "শোনাও", "প্লে কর", "ইউটিউব", "এ"} {
+		"চালাও", "বাজাও", "লাগাও", "শোনাও", "প্লে কর", "ইউটিউব", "এ",
+		// r874 medialisten874: listen-ask filler never searches.
+		"আমি", "শুনতে", "চাই", "শুনবো", "শুনব"} {
 		s = strings.ReplaceAll(s, bn, " ")
 	}
 	var keep []string
@@ -85,7 +90,9 @@ func mediaQuery583(input string) string {
 
 // armMediaChain583 arms the chain on a media-play turn only.
 func (s *toolTurnState) armMediaChain583(input string) {
-	if mediaPlayIntent580(input) {
+	// r878 spotifyplay878: this chain is YouTube-only; an
+	// explicit Spotify ask must never arm it.
+	if mediaPlayIntent580(input) && !mediaSpotify878(input) {
 		s.mc583.query = mediaQuery583(input)
 	}
 }

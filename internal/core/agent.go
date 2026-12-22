@@ -210,6 +210,15 @@ type Agent struct {
 	// dropped by the reset that clears subagentTokens.
 	sideMu    sync.Mutex
 	sideUsage model.Usage
+	// budgetMu860 guards the round-860 task budget ledger and
+	// its current task key (taskbudget860.go): every leg —
+	// main, side, vision, child — booked once under one task
+	// ID, reserved before the leg, reconciled after.
+	budgetMu860     sync.Mutex
+	budgetLedger860 *TaskBudgetLedger
+	budgetTask860   string
+	budgetSeq860    int
+	budgetLegSeq860 int
 	// sideRoute is the M-H5 cheap tier for mechanical side
 	// calls (selector/extraction/compaction/compress), built
 	// from config side_calls in NewAgent or injected with
@@ -587,6 +596,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// subagent that finished after the previous turn ended must not
 	// leak into this turn's accounting (see AddSubagentUsage).
 	a.resetSubagentUsage()
+	// Round 860: a new turn is a new budget task; legs booked
+	// from here (compaction, selector, main steps, vision,
+	// child) share its ID. Late legs from the previous task
+	// keep that task's key until this point.
+	a.beginBudgetTask860(ctx)
 
 	// A new turn starts with no skill active: a skill invoked last
 	// turn does not carry its tool restriction into this one — the
@@ -967,7 +981,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// results→first-video→watch chain (mediachain583.go).
 	turnState.armMediaChain583(input)
 	if mediaSteer580 {
-		messages = append(messages, model.Message{Role: "system", Content: mediaPlayFirstActionSteer580})
+		messages = append(messages, model.Message{Role: "system", Content: mediaPlaySteer878(input)})
 	}
 	// r581 mediacontrol581: media-control turns (gan bondho /
 	// pause / volume) pre-reveal the same bundle + control
@@ -1003,6 +1017,16 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	} else if browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 {
 		messages = append(messages, model.Message{Role: "system", Content: browserFirstActionSteer379})
 	}
+	// r865 dlopen865: Downloads-folder-open turns pre-reveal
+	// launch+ground+input + proof steer (launch kind=file,
+	// then ground must show the file-manager window on
+	// Downloads before any open claim; see dlopen865.go).
+	dlOpenSteer865 := a.preRevealDlOpen865(input)
+	if dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {
+		// r896 folder896: steer picker names the asked
+		// standard folder (Downloads steer byte-identical).
+		messages = append(messages, model.Message{Role: "system", Content: dlOpenSteer896(input)})
+	}
 	// r582 applaunch582: named-app launch turns (calculator /
 	// terminal kholo) pre-reveal launch+ground+input + launch
 	// first-action steer, so step 1 is the launch itself, not
@@ -1010,7 +1034,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// The steer rides only when neither steer above already
 	// does; the bundle still reveals as the fallback path.
 	appLaunchSteer582 := a.preRevealAppLaunch582(input)
-	if appLaunchSteer582 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {
+	if appLaunchSteer582 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {
 		messages = append(messages, model.Message{Role: "system", Content: appLaunchFirstActionSteer582})
 	}
 	// r585 winclose585: window/app close+minimize turns
@@ -1020,7 +1044,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// winclose585.go). The steer rides only when no steer
 	// above already does; the bundle still reveals.
 	winCloseSteer585 := a.preRevealWinClose585(input)
-	if winCloseSteer585 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 {
+	if winCloseSteer585 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 {
 		messages = append(messages, model.Message{Role: "system", Content: winCloseFirstActionSteer585})
 	}
 	// r588 appinput588: named-app interact turns (notepad e
@@ -1032,8 +1056,31 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// steer yields to winStateSteer587. The bundle still
 	// reveals.
 	appInputSteer588 := a.preRevealAppInput588(input)
-	if appInputSteer588 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 {
+	if appInputSteer588 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 {
 		messages = append(messages, model.Message{Role: "system", Content: appInputFirstActionSteer588})
+	}
+	// r900 dark900: dark-mode/night-light toggle turns
+	// (dark mode on koro / night light chalu koro)
+	// pre-reveal launch+ground+input + toggle first-action
+	// steer, so step 1 is ground, not tool_search/skill/
+	// shell-gsettings detours (see dark900.go). Wiring sits
+	// before bright894 so nettoggle899's pending agent.go
+	// hunk (after bright894) stays disjoint. The steer
+	// rides only when no steer above already does; the
+	// bundle still reveals.
+	darkSteer900 := a.preRevealDark900(input)
+	if darkSteer900 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 {
+		messages = append(messages, model.Message{Role: "system", Content: darkFirstActionSteer900})
+	}
+	// r894 bright894: display-brightness turns (brightness
+	// baraw / screen er alo komao) pre-reveal launch+ground+
+	// input + brightness first-action steer, so step 1 is
+	// ground, not tool_search/skill/shell-brightnessctl
+	// detours (see bright894.go). The steer rides only when
+	// no steer above already does; the bundle still reveals.
+	brightSteer894 := a.preRevealBrightness894(input)
+	if brightSteer894 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 {
+		messages = append(messages, model.Message{Role: "system", Content: brightnessFirstActionSteer894})
 	}
 	// r549 shot549: screenshot-intent turns pre-reveal screenshot
 	// + first-action steer and arm the decision-phase guard, so
@@ -1049,7 +1096,17 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// pivot 4b193ee7; see computeruse561.go). The bundle reveals
 	// even on browser/screenshot turns (fallback path); the steer
 	// rides only when neither steer above already does.
-	if a.preRevealComputerUse561(input) && !browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 && !turnState.shot549.armed {
+	// r899 nettoggle899: wifi/bluetooth toggle turns (wifi
+	// bondho koro / bluetooth on koro) pre-reveal launch+
+	// ground+input + toggle first-action steer, so step 1
+	// is ground, not tool_search/skill/shell-nmcli detours
+	// (see nettoggle899.go). The steer rides only when no
+	// steer above already does; the bundle still reveals.
+	netToggleSteer899 := a.preRevealNetToggle899(input)
+	if netToggleSteer899 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 && !brightSteer894 {
+		messages = append(messages, model.Message{Role: "system", Content: netToggleFirstActionSteer899})
+	}
+	if a.preRevealComputerUse561(input) && !dlOpenSteer865 && !browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !appLaunchSteer582 && !winCloseSteer585 && !appInputSteer588 && !brightSteer894 && !netToggleSteer899 && !turnState.shot549.armed {
 		messages = append(messages, model.Message{Role: "system", Content: computerUseFirstActionSteer561})
 	}
 	userMsg := model.Message{Role: "user", Content: input, Images: images}
@@ -1227,7 +1284,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// rephrasing of a deterministic verdict. FAIL is not
 		// terminal here; a recovery leg may still fix it.
 		if step > 0 {
-			if answer := latestVerifyPassFinal655(messages); answer != "" {
+			if answer := latestVerifyPassFinal862(ctx, messages); answer != "" {
 				assistantMsg := model.Message{Role: "assistant", Content: answer}
 				messages = append(messages, assistantMsg)
 				a.recordMessage(assistantMsg)
@@ -1295,7 +1352,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		if step > 0 && (simpleBrowserFlow || turnState.armedBudgetBinds439()) && a.simpleBrowserBudgetActive() { // r434: armed legs undone keep 25k even after a failed complex latch
 			used := a.simpleBrowserUsedSoFar(usage)
 			switch {
-			case used >= simpleBrowserBudgetTokens && (turnState.cf.chainDone || deterministicVerifyFinal655(messages) != "" || (simpleBrowserFlow && detfinalSimpleOK459 && !turnState.armedUndone434() && deterministicChainFinal454(messages) != "")):
+			case used >= simpleBrowserBudgetTokens && (turnState.cf.chainDone || deterministicVerifyFinal862(ctx, messages) != "" || (simpleBrowserFlow && detfinalSimpleOK459 && !turnState.armedUndone434() && deterministicChainFinal454(messages) != "")):
 				// r439 passcap: legs already done (a synth leg may
 				// legitimately execute past 25k, r434) — deliver
 				// the tool-free final with the evidence in hand
@@ -1413,7 +1470,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 				withholdExpensive = used >= simpleBrowserCheckpoint75
 			}
 		}
-		if forceFinalStep && (turnState.cf.chainDone || deterministicVerifyFinal655(messages) != "" || (simpleBrowserFlow && detfinalSimpleOK459 && !turnState.armedUndone434())) {
+		if forceFinalStep && (turnState.cf.chainDone || deterministicVerifyFinal862(ctx, messages) != "" || (simpleBrowserFlow && detfinalSimpleOK459 && !turnState.armedUndone434())) {
 			// r454 detfinal: budget already forces evidence-
 			// only synthesis and the chain legs are done; a
 			// tool-free provider final can 400 on request
@@ -1434,7 +1491,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			// r655: a VERIFY verdict in hand (PASS or honest
 			// FAIL) outranks the Title final — it is the
 			// end-state evidence the task was judged on.
-			answer := deterministicVerifyFinal655(messages)
+			answer := deterministicVerifyFinal862(ctx, messages)
 			if answer == "" {
 				answer = deterministicChainFinal454(messages)
 				if turnState.chainDeniedUndone473() {
@@ -1700,6 +1757,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			}
 		}
 		usage.Add(resp.Usage)
+		a.recordMainUsage860(step, resp.Usage)
 		// Remember this step's prompt size for the next step's
 		// ceiling projection. A provider reporting only a total
 		// contributes that total (slight overestimate,

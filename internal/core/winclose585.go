@@ -38,6 +38,27 @@ import (
 var (
 	winCloseNoun585 = regexp.MustCompile(`\b(?:window|app|application|calculator|terminal|settings|files|file manager|notepad|text editor|vs code|vscode|calendar|clock|photos|camera|browser|firefox|chromium|chrome)\b`)
 	winCloseVerb585 = regexp.MustCompile(`\b(?:bondho|close|minimi[sz]e)\b`)
+	// r890 dlclose890: Downloads-folder close/minimize
+	// ("downloads folder ta bondho koro", "close the
+	// downloads folder") armed nothing at main 7808bc0e —
+	// the blanket "download" exclusion below killed it and
+	// the noun set has no downloads/folder, while dlopen865
+	// excludes close/bondho. The folder/window qualifier is
+	// required so a transfer stop ("download ta bondho
+	// koro", "close the download") keeps today's path.
+	dlCloseNoun890 = regexp.MustCompile(`\bdownloads?\s+(?:folder|window)\b`)
+	dlCloseNeg890  = regexp.MustCompile(`\b(?:don't|do not|dont|never)\s+(?:\w+\s+){0,6}?(?:close|minimi[sz]e|bondho)\b|\b(?:bondho|close|minimi[sz]e)\s+(?:koro|koris|korish|korio)\s+na\b`)
+	// r897 folderclose897: folder896 residual — documents/
+	// pictures/home folder close+minimize ("documents
+	// folder ta bondho koro", "minimize the home folder")
+	// armed nothing at main e2e96d12: the noun set above
+	// has no standard-folder noun and r890 added only the
+	// downloads qualifier, while dlopen865 excludes
+	// close/bondho. Same qualifier rule as r890: folder/
+	// window required, so bare "documents bondho", page
+	// asks and google-docs stay unarmed; music/videos
+	// folders stay out (media guard owns those nouns).
+	stdCloseNoun897 = regexp.MustCompile(`\b(?:documents?|pictures?|home)\s+(?:folder|window)\b`)
 )
 
 // winCloseIntent585 reports whether input asks to close or
@@ -47,10 +68,24 @@ var (
 // a false negative keeps today's tool_search path.
 func winCloseIntent585(input string) bool {
 	s := strings.ToLower(input)
+	dlFolder := dlCloseNoun890.MatchString(s) ||
+		(containsAny379(s, "ডাউনলোডস", "ডাউনলোড ফোল্ডার") &&
+			containsAny379(s, "ফোল্ডার", "উইন্ডো"))
+	stdFolder := stdCloseNoun897.MatchString(s) ||
+		(containsAny379(s, "ডকুমেন্ট", "পিকচার্স", "হোম ফোল্ডার") &&
+			containsAny379(s, "ফোল্ডার", "উইন্ডো"))
+	if stdFolder && strings.Contains(s, "google") {
+		return false
+	}
+	if (dlFolder || stdFolder) && (dlCloseNeg890.MatchString(strings.ReplaceAll(s, "’", "'")) ||
+		containsAny379(s, "বন্ধ করো না", "বন্ধ করিস না")) {
+		return false
+	}
 	if containsAny379(s, "how", "kivabe", "ki bhabe", "কীভাবে",
-		"download", "install", "uninstall",
+		"install", "uninstall",
 		"gan", "song", "music", "video", "youtube",
-		"গান", "ভিডিও", "pause", "chalao", "kholo", "খোলো") {
+		"গান", "ভিডিও", "pause", "chalao", "kholo", "খোলো") ||
+		(strings.Contains(s, "download") && !dlFolder) {
 		return false
 	}
 	verb := winCloseVerb585.MatchString(s) ||
@@ -58,7 +93,7 @@ func winCloseIntent585(input string) bool {
 	if !verb {
 		return false
 	}
-	return winCloseNoun585.MatchString(s) ||
+	return dlFolder || stdFolder || winCloseNoun585.MatchString(s) ||
 		containsAny379(s, "উইন্ডো", "অ্যাপ", "ক্যালকুলেটর",
 			"টার্মিনাল", "সেটিংস", "নোটপ্যাড", "ক্যালেন্ডার",
 			"ক্যামেরা")

@@ -396,6 +396,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          go-version-file: go.mod\n" +
 			"          cache: false\n" +
 			"      - name: gofmt\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -443,6 +445,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          overwrite: true\n",
 			"format must be its own independent mandatory job failing when gofmt lists any file (or errors), publishing the SHA-bound inventory with toolchain/check-time/exit-status provenance to the job summary and as a retained SHA-named artifact even on failure, exiting with the gate status (P0-01 cisplit694, cigateinv710)"},
 		{"      - name: go test\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -507,6 +511,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          go-version-file: go.mod\n" +
 			"          cache: false\n" +
 			"      - name: go vet\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -558,6 +564,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          go-version-file: go.mod\n" +
 			"          cache: false\n" +
 			"      - name: go build\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -611,6 +619,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          go-version-file: go.mod\n" +
 			"          cache: false\n" +
 			"      - name: go test -race\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -674,6 +684,8 @@ func TestCIWorkflow(t *testing.T) {
 			"          go-version-file: go.mod\n" +
 			"          cache: false\n" +
 			"      - name: govulncheck\n" +
+			"        env:\n" +
+			"          GOROOT: \"\"\n" +
 			"        run: |\n" +
 			"          set +e\n" +
 			"          perm=$(ls -ld . 2>/dev/null | awk '{print $1}'); case \"$perm\" in ''|????????w[!t]*) echo \"harness: FAIL — gate cwd is world-writable and non-sticky (mode '$perm'); anyone can replace gate log/inventory evidence by name; chmod 0755 or 1777 the workspace dir (ciparperm788)\"; exit 1;; esac\n" +
@@ -1400,4 +1412,324 @@ func TestCIDateGuardCalendarValid(t *testing.T) {
 			}
 		}
 	}
+}
+
+// P0 (cigoenv843, makegoflags834/gotoolchain838 +
+// install.sh 835/839 ci.yml mirror): Makefile and
+// install.sh pin GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK, but
+// ci.yml pinned none of the four (only env block: race
+// CGO_ENABLED). Probe on main a917ffaf (real go1.27.4):
+// GOFLAGS=-skip=TestBroken and GOFLAGS=-overlay=<json>
+// replacing the failing test file both turned a red
+// suite exit 0 false-green; a GOENV file carrying
+// GOFLAGS=-skip won over empty env GOFLAGS (still exit
+// 0), GOENV=off + GOFLAGS= empty restored exit 1;
+// GOTOOLCHAIN=go1.27.5+path with a forged go1.27.5
+// first on PATH made the real go tool exec the forged
+// binary for go test, exit 0 forged output, while
+// GOTOOLCHAIN=local restored the real exit 1; a go.work
+// replace swapping a dependency for a clean copy turned
+// a failing test exit 0, GOWORK=off restored exit 1
+// (on this zero-dependency tree the workspace reshape
+// is red/by-design today — the pin closes the
+// hermeticity debt, same rationale as Makefile 838).
+// The workflow-level env pins the same four values as
+// Makefile/install.sh for every job. Union note: the
+// citarget842 GOOS/GOARCH leg adds its two lines to the
+// same single workflow env block, so this guard allows
+// exactly those sibling lines and nothing else there.
+// Residual: forged go first on PATH / setup-go itself
+// (operator/supply-chain seam); GOENV-reliant runners
+// fail closed red, never green.
+func TestCIGoEnvHermeticNeverFalseGreen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("CI run steps are bash on ubuntu-24.04")
+	}
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read ci.yml: %v", err)
+	}
+	text := string(raw)
+	pinLines := map[string]bool{
+		`  GOFLAGS: ""`:        true,
+		`  GOENV: "off"`:       true,
+		`  GOTOOLCHAIN: local`: true,
+		`  GOWORK: "off"`:      true,
+	}
+	siblingLines := map[string]bool{
+		`  GOOS: linux`:   true,
+		`  GOARCH: amd64`: true,
+	}
+
+	t.Run("workflow env pins hermetic go config", func(t *testing.T) {
+		lines := strings.Split(text, "\n")
+		inEnv := false
+		seen := map[string]bool{}
+		for _, line := range lines {
+			if line == "env:" {
+				if inEnv || len(seen) > 0 {
+					t.Errorf("ci.yml has more than one top-level env block: duplicate env keys are invalid and one pin set would be dropped (P0 cigoenv843)")
+				}
+				inEnv = true
+				continue
+			}
+			if inEnv {
+				if line == "" || !strings.HasPrefix(line, "  ") {
+					inEnv = false
+					continue
+				}
+				if pinLines[line] {
+					seen[line] = true
+				} else if !siblingLines[line] {
+					t.Errorf("ci.yml workflow env line %q is not a pinned hermetic value: only the GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK pins (plus citarget842 GOOS/GOARCH) may sit in the workflow env block (P0 cigoenv843)", line)
+				}
+			}
+		}
+		for pin := range pinLines {
+			if !seen[pin] {
+				t.Errorf("ci.yml workflow env block is missing exact pin line %q: GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK must be pinned for every job (P0 cigoenv843)", pin)
+			}
+		}
+	})
+
+	t.Run("no override seam", func(t *testing.T) {
+		for _, line := range strings.Split(text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.Contains(line, "GITHUB_ENV") {
+				t.Errorf("ci.yml line %q writes GITHUB_ENV: a later-step env write could override the workflow hermetic pin (P0 cigoenv843)", line)
+			}
+			for _, name := range []string{"GOFLAGS", "GOENV", "GOTOOLCHAIN", "GOWORK"} {
+				if strings.Contains(line, name) && !pinLines[line] {
+					t.Errorf("ci.yml non-comment line %q mentions %s outside the workflow pin: job/step env or a run-script assignment would override it (P0 cigoenv843)", line, name)
+				}
+			}
+		}
+	})
+
+	t.Run("pin overrides hostile GOENV file", func(t *testing.T) {
+		home := t.TempDir()
+		goenvDir := filepath.Join(home, ".config", "go")
+		if err := os.MkdirAll(goenvDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goenvDir, "env"), []byte("GOFLAGS=-skip=TestBroken\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Empty env GOFLAGS alone does not override the
+		// GOENV file: the hostile value wins. This is why
+		// the pin also carries GOENV=off.
+		cmd := exec.Command("go", "env", "GOFLAGS")
+		cmd.Env = append(os.Environ(), "HOME="+home, "GOFLAGS=", "GOENV=", "GOTOOLCHAIN=local", "GOWORK=off")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go env GOFLAGS with hostile GOENV file: %v", err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "-skip=TestBroken" {
+			t.Errorf("go env GOFLAGS = %q, want -skip=TestBroken from the hostile GOENV file: empty env GOFLAGS must not override it, or the GOENV=off pin leg is unproven (P0 cigoenv843)", got)
+		}
+		// The full workflow pin neutralises the file.
+		cmd = exec.Command("go", "env", "GOFLAGS", "GOENV", "GOTOOLCHAIN", "GOWORK")
+		cmd.Env = append(os.Environ(), "HOME="+home, "GOFLAGS=", "GOENV=off", "GOTOOLCHAIN=local", "GOWORK=off")
+		out, err = cmd.Output()
+		if err != nil {
+			t.Fatalf("go env with pin: %v", err)
+		}
+		// go env prints GOENV empty when it is off, so the
+		// pinned output is two empty lines, then local/off.
+		if got := strings.TrimRight(string(out), "\n"); got != "\n\nlocal\noff" {
+			t.Errorf("go env GOFLAGS/GOENV/GOTOOLCHAIN/GOWORK = %q, want empty/empty(off)/local/off: the workflow pin must override a hostile GOENV file (P0 cigoenv843)", got)
+		}
+	})
+}
+
+// P0 (citarget842, maketarget840/insttarget841 ci.yml
+// mirror): Makefile and install.sh pin GOOS/GOARCH, but
+// ci.yml pinned neither (only env block: race
+// CGO_ENABLED). Probe on main a0c7578f (real go1.27.4):
+// a broken linux/amd64-tagged file is red native
+// (build/vet exit 1) yet GOARCH=arm64 / GOOS=darwin
+// build and GOARCH=arm64 vet exit 0 green (tagged file
+// excluded); cross go test is red/by-design (exec format
+// error). On the real tree GOOS=darwin/windows swaps
+// internal/tools spawnlimit_linux.go (real prlimit leg)
+// for the spawnlimit_other.go stub, so CI would certify
+// the stub and never compile the Linux leg. Empty
+// GOOS/GOARCH (the Makefile/install pin) does NOT
+// override a hostile GOENV file and ci.yml does not pin
+// GOENV=off, so the workflow pins explicit linux/amd64
+// (pinned ubuntu-24.04 x64 runner; fail-closed if the
+// runner arch changes). Residual: ci.yml GOFLAGS/GOENV/
+// GOTOOLCHAIN/GOWORK mirrors; direct cross-compile
+// outside CI (operator seam).
+func TestCIGoosGoarchNeverFalseGreen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("CI run steps are bash on ubuntu-24.04")
+	}
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read ci.yml: %v", err)
+	}
+	text := string(raw)
+
+	t.Run("workflow env pins native target", func(t *testing.T) {
+		block := "permissions:\n  contents: read\n\nenv:\n  GOOS: linux\n  GOARCH: amd64\n  GOFLAGS: \"\"\n  GOENV: \"off\"\n  GOTOOLCHAIN: local\n  GOWORK: \"off\"\n\njobs:\n"
+		if !strings.Contains(text, block) {
+			t.Errorf("ci.yml is missing the exact workflow-level env pin block %q: GOOS/GOARCH must be pinned linux/amd64 for every job (P0 citarget842)", block)
+		}
+	})
+
+	t.Run("no override seam", func(t *testing.T) {
+		for _, line := range strings.Split(text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.Contains(line, "GITHUB_ENV") {
+				t.Errorf("ci.yml line %q writes GITHUB_ENV: a later-step env write could override the workflow GOOS/GOARCH pin (P0 citarget842)", line)
+			}
+			if (strings.Contains(line, "GOOS") || strings.Contains(line, "GOARCH")) &&
+				line != "  GOOS: linux" && line != "  GOARCH: amd64" {
+				t.Errorf("ci.yml non-comment line %q mentions GOOS/GOARCH outside the workflow pin: job/step env or a run-script assignment would override it (P0 citarget842)", line)
+			}
+		}
+	})
+
+	t.Run("pin overrides hostile GOENV file", func(t *testing.T) {
+		goenv := filepath.Join(t.TempDir(), "goenv")
+		if err := os.WriteFile(goenv, []byte("GOOS=darwin\nGOARCH=arm64\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "env", "GOOS", "GOARCH")
+		cmd.Env = append(os.Environ(), "GOENV="+goenv, "GOOS=linux", "GOARCH=amd64")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go env with pin: %v", err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "linux\namd64" {
+			t.Errorf("go env GOOS/GOARCH = %q, want linux/amd64: explicit pin must override a hostile GOENV file (P0 citarget842)", got)
+		}
+	})
+}
+
+// P0 (cigoroot847, makegoroot845/instgoroot846 ci.yml
+// mirror): Makefile and install.sh pin GOROOT empty so
+// the go binary resolves its baked-in root, but ci.yml
+// pinned no GOROOT. Probe on main f6af74b1: the
+// GOENV-file leg is already dead (GOENV=off pinned
+// workflow-wide, cigoenv843) and a forged runner or
+// workflow-env GOROOT does not reach the go steps —
+// all six jobs run checkout, then setup-go, then the
+// go step, and setup-go exports GOROOT via GITHUB_ENV,
+// which overrides workflow/job env for later steps.
+// That same precedence makes a workflow-env
+// GOROOT: "" pin a dead pin: setup-go's export would
+// overwrite it before every go invocation. The genuine
+// residual is that each go invocation still trusts the
+// setup-go-exported GOROOT env value instead of the
+// binary's baked-in root. Step-level env beats
+// GITHUB_ENV, so each go run step pins GOROOT: ""
+// (empty = baked-in root; the GOENV=off workflow pin
+// stops a GOENV file refilling it, since empty env
+// GOROOT alone loses to a GOENV-file GOROOT — 845
+// probe). Real-go probe (go1.27.4): forged env GOROOT
+// fails "cannot find GOROOT directory" and a planted
+// root would supply std/pkg/tool; GOROOT= GOENV=off
+// resolves the baked-in root even with a hostile
+// GOENV file. Residual: setup-go itself / forged go
+// on PATH (operator/supply-chain seam); GOROOT-reliant
+// runners fail closed red, never green.
+func TestCIGorootNeverFalseGreen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("CI run steps are bash on ubuntu-24.04")
+	}
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read ci.yml: %v", err)
+	}
+	text := string(raw)
+	steps := []string{"gofmt", "go vet", "go build", "go test", "go test -race", "govulncheck"}
+
+	t.Run("every go step pins empty GOROOT at step level", func(t *testing.T) {
+		for _, step := range steps {
+			block := "      - name: " + step + "\n" +
+				"        env:\n" +
+				"          GOROOT: \"\"\n" +
+				"        run: |\n"
+			if !strings.Contains(text, block) {
+				t.Errorf("ci.yml step %q is missing the exact step-level GOROOT pin block %q: step env is the only level that beats setup-go's GITHUB_ENV GOROOT export (P0 cigoroot847)", step, block)
+			}
+		}
+	})
+
+	t.Run("no override seam", func(t *testing.T) {
+		pins := 0
+		for _, line := range strings.Split(text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.Contains(line, "GITHUB_ENV") {
+				t.Errorf("ci.yml line %q writes GITHUB_ENV: a later-step env write could override the workflow hermetic pins (P0 cigoroot847)", line)
+			}
+			if strings.Contains(line, "GOROOT") {
+				if line != `          GOROOT: ""` {
+					t.Errorf("ci.yml non-comment line %q mentions GOROOT outside the step-level pin: a workflow/job env GOROOT is overwritten by setup-go's export (dead pin) and a run-script assignment would reshape the toolchain root (P0 cigoroot847)", line)
+				} else {
+					pins++
+				}
+			}
+		}
+		if pins != len(steps) {
+			t.Errorf("ci.yml has %d step-level GOROOT pins, want exactly %d, one per go step (P0 cigoroot847)", pins, len(steps))
+		}
+	})
+
+	t.Run("pin resolves baked-in root despite hostile GOENV file", func(t *testing.T) {
+		home := t.TempDir()
+		goenvDir := filepath.Join(home, ".config", "go")
+		if err := os.MkdirAll(goenvDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		forged := filepath.Join(t.TempDir(), "forged-goroot")
+		if err := os.WriteFile(filepath.Join(goenvDir, "env"), []byte("GOROOT="+forged+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Without the step pin, an exported forged GOROOT
+		// reaches the go tool and reshapes/fails root
+		// resolution: this is the seam the pin closes.
+		cmd := exec.Command("go", "env", "GOROOT")
+		cmd.Env = append(os.Environ(), "HOME="+home, "GOROOT="+forged, "GOENV=off")
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Errorf("go env GOROOT with forged exported GOROOT = %q, want failure: the unpinned seam must be proven live (P0 cigoroot847)", strings.TrimSpace(string(out)))
+		}
+		// Baked-in root, clean environment.
+		cmd = exec.Command("go", "env", "GOROOT")
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "GOROOT=", "GOENV=off")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go env GOROOT baked-in: %v", err)
+		}
+		baked := strings.TrimSpace(string(out))
+		if baked == "" || baked == forged {
+			t.Fatalf("baked-in GOROOT = %q, want a real toolchain root (P0 cigoroot847)", baked)
+		}
+		// The step pin (GOROOT empty) plus the workflow
+		// GOENV=off pin resolves the baked-in root even
+		// with the hostile GOENV file in place.
+		cmd = exec.Command("go", "env", "GOROOT")
+		cmd.Env = append(os.Environ(), "HOME="+home, "GOROOT=", "GOENV=off")
+		out, err = cmd.Output()
+		if err != nil {
+			t.Fatalf("go env GOROOT with pin: %v", err)
+		}
+		if got := strings.TrimSpace(string(out)); got != baked {
+			t.Errorf("go env GOROOT with step pin = %q, want baked-in %q: empty GOROOT + GOENV=off must override a hostile GOENV file (P0 cigoroot847)", got, baked)
+		}
+	})
 }

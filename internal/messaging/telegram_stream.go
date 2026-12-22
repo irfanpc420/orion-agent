@@ -238,6 +238,64 @@ func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBy
 	}
 }
 
+// trackTurn registers one unit of in-flight turn work (a dispatched
+// handle, a debounce flush, a detached turn body) and returns its
+// completion func. Unlike a sync.WaitGroup, registering is safe
+// concurrently with WaitTurns even when the count is zero (oriond
+// waits while PollStream may still dispatch), so shutdown can join
+// turn tails without a WaitGroup Add/Wait race (pollerlock855).
+func (g *TelegramGateway) trackTurn() func() {
+	g.turnMu.Lock()
+	if g.turnCount == 0 {
+		g.turnIdle = make(chan struct{})
+	}
+	g.turnCount++
+	g.turnMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.turnMu.Lock()
+			g.turnCount--
+			if g.turnCount == 0 && g.turnIdle != nil {
+				close(g.turnIdle)
+				g.turnIdle = nil
+			}
+			g.turnMu.Unlock()
+		})
+	}
+}
+
+// WaitTurns waits, up to timeout, for all tracked turn work to
+// finish — including the handle tail after the turn handler returns
+// (reply send, inbox finish, markDecided offset persistence,
+// detached turn-job update). It reports true when idle; false means
+// the timeout hit with turn work still in flight and the caller
+// proceeds anyway. A zero timeout returns at once. PollStream
+// itself never waits for turns (prompt return on cancel is its
+// contract); the entrypoints call WaitTurns after PollStream/Drain
+// so no writer races data-dir teardown or process exit.
+func (g *TelegramGateway) WaitTurns(timeout time.Duration) bool {
+	if g == nil {
+		return true
+	}
+	g.turnMu.Lock()
+	if g.turnCount == 0 {
+		g.turnMu.Unlock()
+		return true
+	}
+	idle := g.turnIdle
+	g.turnMu.Unlock()
+	if timeout <= 0 {
+		return false
+	}
+	select {
+	case <-idle:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) error {
 	if handler == nil {
 		return errors.New("messaging: telegram PollStream: handler must not be nil")
@@ -274,10 +332,14 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// capture() swap of the global os.Stderr — g.logf reads that
 	// global at call time). PollStream waits for these handlers
 	// before returning (defer handlers.Wait()), so no handler logs
-	// after return. The turn handler (handle) is NOT tracked: it
-	// runs the full turn and never calls g.logf, so it cannot race
-	// on os.Stderr, and waiting for it would delay shutdown for
-	// the whole turn.
+	// after return. The turn handler (handle) is NOT in this
+	// WaitGroup: waiting for it here would delay PollStream's
+	// return for the whole turn. It is tracked separately
+	// (trackTurn/WaitTurns, pollerlock855) so the entrypoints can
+	// join its state-writing tail with a bound at shutdown —
+	// Drain alone unregisters at handler return, before
+	// markDecided persists the offset, and that tail raced
+	// data-dir teardown (TempDir "directory not empty").
 	var handlers sync.WaitGroup
 	defer handlers.Wait()
 	var chatLocks [64]sync.Mutex
@@ -608,13 +670,10 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// apology instead of leaving a dangling half reply above
 		// a separate apology message (P2-3).
 		var panicStream *replyStreamer
-		// panicCardCreated reports whether the terminal card
-		// exists, set once the turn's card syncer is created: a
-		// panic apology with a card must land fresh-last after
-		// the card's final edit (the deferred stopTyping flushes
-		// it before this recover runs), never as an in-place edit
-		// of the buried streamed message (card-UX fix round 1).
-		var panicCardCreated func() bool
+		// panicOwner is the turn's single message owner
+		// (turnmsg863): a panic apology replaces the progress
+		// message in place instead of pointer + fresh.
+		var panicOwner *turnMessage863
 		// A panic in the handler (the agent loop) must not kill the
 		// daemon: report it to the chat like any other handler error
 		// and keep polling.
@@ -632,13 +691,15 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					msg = RedactDisplayText(msg)
 				}
 				// Best effort: a failed apology must not kill polling.
-				if panicCardCreated != nil && panicCardCreated() && panicStream != nil {
+				if panicOwner != nil && panicOwner.claimed() && panicStream != nil {
 					text := msg
 					if partial := panicStream.partialText(); partial != "" {
 						text = partial + "\n\n⚠️ " + msg
 					}
-					panicStream.retireToPointer()
-					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", text)
+					panicStream.stopOnly863()
+					if !panicOwner.finalPlain(text) {
+						g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", text)
+					}
 				} else if panicStream == nil || !panicStream.finishError(msg) {
 					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", msg)
 				}
@@ -801,7 +862,13 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// swaps in its own streamer for its handler call so its
 		// deltas never mix into the main turn's message, then
 		// restores mainStream for the main reply's finalisation.
+		// turnmsg863: ONE owner message for this turn — card
+		// progress and streamed text edit the same message, the
+		// first final replaces it (owner order 2026-12-16).
+		turnOwner := newTurnMessage863(g, ctx, chatID)
+		panicOwner = turnOwner
 		mainStream := newReplyStreamer(g, ctx, chatID)
+		mainStream.owner863 = turnOwner
 		curStream := mainStream
 		panicStream = mainStream
 		// busySt is this turn's busy-input state, registered
@@ -817,12 +884,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// Only the final Flush (stopTyping, after the sink
 		// closes) waits on card network I/O.
 		cardSync := newCardSyncer(
-			func(text string) (int64, error) { return g.SendMessageHTML(ctx, chatID, text) },
-			func(msgID int64, text string) error { return g.EditMessageText(ctx, chatID, msgID, text) },
+			turnOwner.sendHTML,
+			turnOwner.editHTML,
 			cardEditThrottle,
 		)
 		cardCreated := cardSync.Created
-		panicCardCreated = cardSync.Created
 		emit := func(ev core.ProgressEvent) {
 			// Streamed reply text (P2-3) goes to the current
 			// turn's reply streamer; step boundaries reset its
@@ -904,14 +970,18 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// note on non-command text so the model can spend it via
 		// origin:"shared". No share, no note — the model asks.
 		handlerCtx, text = injectOrigin(handlerCtx, g.OriginStore(), SurfaceTelegram, chatID, senderID, g.ownerID, text)
-		// The update id travels with the turn (F-A9-1): the
-		// agent loop reads it from the context and replays
-		// recorded tool results from the durable tool journal
-		// instead of re-executing them, so a turn killed
-		// mid-execution and re-delivered after a restart runs
-		// each tool exactly once. Callbacks carry no turn and
-		// get no update id.
-		handlerCtx = core.WithUpdateID(handlerCtx, upd.UpdateID)
+		// The task identity travels with the turn (F-A9-1,
+		// taskid859): the agent loop reads it from the context
+		// and replays recorded tool results from the durable
+		// tool journal instead of re-executing them, so a turn
+		// killed mid-execution and re-delivered after a restart
+		// runs each tool exactly once — scoped to THIS task
+		// (surface+chat+update), never a bare update id another
+		// task could share. Callbacks carry no turn and get no
+		// identity.
+		handlerCtx = core.WithTaskIdentity(handlerCtx, core.TaskIdentity{
+			Surface: SurfaceTelegram, ChatID: chatID, SenderID: senderID, UpdateID: upd.UpdateID,
+		})
 		// Subagent progress sink (card-UX fix): a spawn during
 		// this turn picks the sink up from ctx (tools/subagent.go)
 		// and the child forwards its tool activity here, folding
@@ -987,6 +1057,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// (merge-reconcile: main noted ids in its synchronous
 		// syncCard, card-UX moved card I/O to the worker).
 		mainStream.onMessageID = busySt.noteMessageID
+		turnOwner.onID = busySt.noteMessageID
 		cardSync.setOnMessageID(busySt.noteMessageID)
 		reply, stats, herr := handler(turnCtx, chatID, text, images, emit)
 		// NOTE: stopTyping is deliberately NOT called here. It
@@ -1026,6 +1097,17 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// visual order wrong. With leftovers, main and
 		// leftover finals all go fresh, in order.
 		forceFresh := false
+		// deliverFinal863 lands one final: the first final
+		// replaces the owner progress message in place (only
+		// the response remains); later leftover finals and
+		// no-owner/failed-edit finals go fresh in order.
+		deliverFinal863 := func(stream *replyStreamer, text, label string) {
+			stream.stopOnly863()
+			if turnOwner.finalPlain(text) {
+				return
+			}
+			g.sendFinalReply(ctx, chatID, label, text)
+		}
 		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) bool {
 			if herr != nil {
 				// Max-steps wrap-up (card-UX fix): deliver the
@@ -1045,8 +1127,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					if stats != nil {
 						text += "\n\n" + FormatFooter(stats)
 					}
-					stream.retireToPointer()
-					g.sendFinalReply(ctx, chatID, "token-ceiling partial findings", text)
+					deliverFinal863(stream, text, "token-ceiling partial findings")
 					return false
 				}
 				var provErr *core.ProviderStepError
@@ -1057,8 +1138,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						if stats != nil {
 							text += "\n\n" + FormatFooter(stats)
 						}
-						stream.retireToPointer()
-						g.sendFinalReply(ctx, chatID, "provider-error partial findings", text)
+						deliverFinal863(stream, text, "provider-error partial findings")
 						return false
 					}
 				}
@@ -1070,36 +1150,20 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						if stats != nil {
 							text += "\n\n" + FormatFooter(stats)
 						}
-						stream.retireToPointer()
-						g.sendFinalReply(ctx, chatID, "max-steps partial findings", text)
+						deliverFinal863(stream, text, "max-steps partial findings")
 						return false
 					}
 				}
 				msg := userErrorMessage(herr)
-				if cardCreated() || forceFresh {
-					// Final message LAST, fresh (card-UX fix):
-					// the card (and any approval cards) landed
-					// after the early streamed message, so an
-					// in-place final edit would bury the
-					// outcome. Partial text rides along in the
-					// fresh message; the early message becomes
-					// a pointer.
-					text := msg
-					if partial := stream.partialText(); partial != "" {
-						text = partial + "\n\n⚠️ " + msg
-					}
-					stream.retireToPointer()
-					g.sendFinalReply(ctx, chatID, "error reply", text)
-					return false
+				// turnmsg863: partial + note replaces the owner
+				// progress message in place (first final), or
+				// goes fresh when no owner message exists / a
+				// leftover final follows the main final.
+				text := msg
+				if partial := stream.partialText(); partial != "" {
+					text = partial + "\n\n⚠️ " + msg
 				}
-				// Mid-stream failure: the streamed message's
-				// final state is partial text + this note
-				// (finishError); with no partial it declines
-				// and the plain apology goes out whole, as
-				// before streaming (P2-3).
-				if !stream.finishError(msg) {
-					g.sendFinalReply(ctx, chatID, "error reply", msg)
-				}
+				deliverFinal863(stream, text, "error reply")
 				return false
 			}
 			if reply == "" {
@@ -1113,13 +1177,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// must not conjure a stopped note for a turn
 				// that showed nothing (fix round 3, P3).
 				partial := stream.partialText()
-				if cardCreated() || (forceFresh && strings.TrimSpace(partial) != "") {
+				if cardCreated() || turnOwner.claimed() && !turnOwner.isFinalised() || (forceFresh && strings.TrimSpace(partial) != "") {
 					text := "⏹ (stopped)"
 					if partial != "" {
 						text = partial + "\n\n" + text
 					}
-					stream.retireToPointer()
-					g.sendFinalReply(ctx, chatID, "stopped reply", text)
+					deliverFinal863(stream, text, "stopped reply")
 					return false
 				}
 				stream.finishStopped()
@@ -1132,25 +1195,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if report != "" {
 				reply += "\n\n" + report
 			}
-			if cardCreated() || forceFresh {
-				// Final reply LAST as a fresh message (card-UX
-				// fix): stopTyping already did the card's
-				// final edit, so this send is the last thing
-				// in the chat — never buried above the card
-				// or approval messages. The early streamed
-				// message (if any) retires to a pointer.
-				stream.retireToPointer()
-				g.sendFinalReply(ctx, chatID, "final reply", reply)
-				return audioDelivered
-			}
-			// No card: final edit of the streamed message when
-			// one exists (chunk 1; later chunks as new messages —
-			// the whole-path split); otherwise, or when the
-			// final edit failed, the whole reply as a new
-			// message, exactly as before streaming (P2-3).
-			if !stream.finish(reply) {
-				g.sendFinalReply(ctx, chatID, "final reply", reply)
-			}
+			// turnmsg863: first final replaces the owner
+			// progress message — only the response remains.
+			// No owner message (short/fast turn) or a later
+			// leftover final goes fresh whole, as before.
+			deliverFinal863(stream, reply, "final reply")
 			return audioDelivered
 		}
 
@@ -1196,7 +1245,14 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				break
 			}
 			for _, lf := range leftovers {
-				lfCtx, lfCancel := context.WithCancel(core.WithUpdateID(handlerCtx, lf.UpdateID))
+				// A leftover is a new task (taskid859): rebind
+				// the identity to its update id, sender unknown
+				// — never the main turn's journal namespace.
+				lfID, _ := core.TaskIdentityFromContext(handlerCtx)
+				if !lfID.Valid() {
+					lfID = core.TaskIdentity{Surface: SurfaceTelegram, ChatID: chatID}
+				}
+				lfCtx, lfCancel := context.WithCancel(core.WithTaskIdentity(handlerCtx, lfID.RebindUpdate(lf.UpdateID)))
 				// Leftover steers are text-only by construction
 				// (core.SteeredMessage carries Text + UpdateID,
 				// no images — photos never enter the steer path),
@@ -1207,6 +1263,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// call, finalise it, then restore the main
 				// turn's streamer.
 				lfStream := newReplyStreamer(g, ctx, chatID)
+				lfStream.owner863 = turnOwner
 				lfStream.onMessageID = busySt.noteMessageID
 				curStream = lfStream
 				panicStream = lfStream
@@ -1284,7 +1341,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		done := make(chan struct{})
 		chatID := upd.Message.Chat.ID
 		var detached atomic.Bool
+		turnDone := g.trackTurn()
 		go func() {
+			defer turnDone()
 			defer close(done)
 			var once sync.Once
 			handleTurnBody(upd, text, images, voiceOrigin, func() { once.Do(func() { close(started) }) }, func(reply string) {
@@ -1323,8 +1382,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// handleTurn. It owns the confirmation discipline (markDecided
 	// on completion, never at spawn — F-A8-2) and the semaphore
 	// slot; handleTurn owns the lock, the card and the recovery.
-	handle := func(upd Update) {
-		// Registered first, so it runs LAST (LIFO): after the
+	handle := func(upd Update, turnDone func()) {
+		// Registered first, so it runs LAST (LIFO): after
+		// markDecided persists the offset, the turn-work tracker
+		// (registered before spawn, pollerlock855) completes.
+		defer turnDone()
+		// markDecided runs after the
 		// reply/apology is sent, after the panic recovery, and
 		// after the semaphore slot is released. The update is
 		// confirmed only once this handler has fully completed
@@ -1355,7 +1418,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	deb := newDebouncer(g.debounceWindow, func(key debounceKey, parts []Update) {
 		merged := mergeDebouncedUpdates(parts)
 		g.stampDispatch(merged.UpdateID, key.chatID)
+		turnDone := g.trackTurn()
 		go func() {
+			defer turnDone()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -2148,7 +2213,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			// taken for it would never be released, stalling
 			// the queue behind a handle that does not exist.
 			g.stampDispatch(upd.UpdateID, upd.Message.Chat.ID)
-			go handle(upd)
+			go handle(upd, g.trackTurn())
 			// No markDecided here: the update is confirmed only
 			// when handle completes (its defer, F-A8-2).
 			progress++
