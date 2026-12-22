@@ -24,13 +24,18 @@ func TestProviderRouting(t *testing.T) {
 		if strings.Contains(a.SystemPrompt(), legacyDiscovery) {
 			t.Fatal("two discovery policies")
 		}
-		for _, input := range []string{"হাই", "বাংলা গান চালাও", "gan chalao na", "আজ সিঙ্গাপুরে বৃষ্টি হবে?", "Do not open Firefox", "স্ক্রিনশট নাও", "open Downloads", "brightness barai dao", "কিছু click করবে না"} {
+		for _, input := range []string{"হাই", "বাংলা গান চালাও", "gan chalao na", "আজ সিঙ্গাপুরে বৃষ্টি হবে?", "Do not open Firefox", "স্ক্রিনশট নাও", "open Downloads", "brightness barai dao", "dark mode on koro", "নাইট লাইট বন্ধ করো", "turn on bluetooth", "ওয়াইফাই বন্ধ করো", "কিছু click করবে না"} {
 			a := deferralTestAgent(t)
 			a.cfg.ProviderRouting = true
 			a.RestoreRevealedTools([]string{"input"})
 			p := &fakeProvider{chatFn: func(call int, req model.ChatRequest) (*model.ChatResponse, error) {
 				if call != 1 || !reflect.DeepEqual(cold, req.Tools) || len(a.RevealedTools()) != 0 {
 					t.Fatalf("changed first step for %q", input)
+				}
+				for _, m := range req.Messages {
+					if m.Role == "system" && (strings.Contains(m.Content, darkFirstActionSteer900) || strings.Contains(m.Content, netToggleFirstActionSteer899)) {
+						t.Fatalf("legacy toggle steering crossed provider routing boundary for %q", input)
+					}
 				}
 				return textResponse("ok"), nil
 			}}
