@@ -63,3 +63,21 @@ Provider mirrors Bengali script, Banglish, English or the requested mix. Default
 - Account change accepted by the site, final provider returns 429 → local readback reports the actual state. “নবায়ন বন্ধ হয়েছে। বর্তমান প্ল্যানের মেয়াদ এখনো শেষ হয়নি।” Use only when both claims have receipts.
 
 For 400 repair the adapter once if justified, for 429 obey the bounded delay or an approved alternate, for 402 disable that route pending owner action. No provider failure discards existing evidence. Persist a terminal record even on panic, timeout or cancellation. Only closed, scoped exchanges enter subsequent history. Unresolved effects survive separately for reconciliation.
+
+## Worked trace · one task survives a failed final model call
+
+Design exercise only. Identifiers are symbolic and the events are not a laptop recording.
+
+|Sequence|Decision owner|Recorded outcome|
+|---|---|---|
+|Receipt T|Telegram adapter|Same owner update delivered twice. One durable task, one queued item, one delivery slot|
+|Attempt A|Provider|Interprets “বাংলা গান চালাও” as a request for playback. Selects play_media, Bengali music constraints, permitted player and Bengali script|
+|Proposal P|Coordinator|Validates player handle. If the provider has no suitable handle, ask for source selection or obtain a non-acting catalog observation first|
+|Wait W|Owner|An app would become visible. Show the app name and effect on the existing message. Wait without spending or retaining seat control|
+|Action X|Adapter|After approval recheck focus and queue generation. Commit the dispatch marker. Open once and record the target instance. Do not attach to an unrelated existing player|
+|Action Y|Adapter|Check current track and playback first. If already playing the match, do nothing. Otherwise dispatch the approved play operation once|
+|Observation O|Verifier|Match track, player and progress across timed samples. Record output-route evidence separately. An empty first observation triggers another authorized sensor|
+|Optional attempt B|Provider transport|Only if additional narrative was requested and budget allows. Suppose it returns 429. Preserve O and record unknown usage if the attempt lacks a trustworthy receipt|
+|Closure|Local renderer|Produce the scoped Bengali result from O, explicitly distinguish audible output from observed playback. Footer remains unknown if unresolved. Replace progress on the original message and close T|
+
+If power fails after Y but before O, the restarted worker is allowed to observe the player. It is not allowed to press play a second time merely because the result record is missing. If playback or authority cannot be recovered, close as unknown. A fresh Telegram task begins from its own input. It never consumes T's unsealed text as the question.

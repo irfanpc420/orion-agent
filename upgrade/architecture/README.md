@@ -44,19 +44,25 @@ flowchart TD
 
 ## Ten decisions
 
+Each number links to the decision record and its acceptance experiment.
+
 |#|Decision|Rejected alternative and cost|
 |---|---|---|
-|1|Provider interprets, plans and chooses capabilities|Verb lists fail across spelling, negation and mixed goals|
-|2|Small semantic menu with first operation inline, bounded sticky schemas|Full schemas tax chat. Search-only adds a model trip|
-|3|One durable task and action log, one writer per chat|A conversation buffer cannot resolve replay after a crash|
-|4|Every provider attempt reserves from one parent ledger|Separate side budgets hide the real cost|
-|5|Readback controls outcome, with uncertainty preserved|A successful click or a confident judge can certify the wrong thing|
-|6|One editable delivery record, surface-specific rendering|Independent progress and final senders duplicate replies|
-|7|Local transactional store, consented facts, bounded recall|Implicit transcript mining turns hostile text into future instructions|
-|8|Capability-aware provider adapters with explicit owner routes|Silent paid fallback changes the owner's financial decision|
-|9|Go proof contracts above replaceable device adapters|Shell-first workarounds confuse process launch with visible results|
-|10|Narrow, expiring permissions independent of sandbox posture|Blanket same-origin approval extends to account changes|
+|[1](adr/001-provider-routing.md)|Provider interprets, plans and chooses capabilities|Verb lists fail across spelling, negation and mixed goals|
+|[2](adr/002-capability-menu.md)|Small semantic menu with first operation inline, bounded sticky schemas|Full schemas tax chat. Search-only adds a model trip|
+|[3](adr/003-task-journal.md)|One durable task and action log, one writer per chat|A conversation buffer cannot resolve replay after a crash|
+|[4](adr/004-usage-ledger.md)|Every provider attempt reserves from one parent ledger|Separate side budgets hide the real cost|
+|[5](adr/005-verified-effects.md)|Readback controls outcome, with uncertainty preserved|A successful click or a confident judge can certify the wrong thing|
+|[6](adr/006-one-message.md)|One editable delivery record, surface-specific rendering|Independent progress and final senders duplicate replies|
+|[7](adr/007-local-memory.md)|Local transactional store, consented facts, bounded recall|Implicit transcript mining turns hostile text into future instructions|
+|[8](adr/008-provider-fallback.md)|Capability-aware provider adapters with explicit owner routes|Silent paid fallback changes the owner's financial decision|
+|[9](adr/009-device-adapters.md)|Go proof contracts above replaceable device adapters|Shell-first workarounds confuse process launch with visible results|
+|[10](adr/010-sandbox-authority.md)|Narrow, expiring permissions independent of sandbox posture|Blanket same-origin approval extends to account changes|
 
 Shrink the steering block in `internal/core/agent.go:945–1086`, implicit rewrites at 1759 and 2027, discovery text in `internal/tools/tool_search.go:344–359` and competing send paths in `internal/messaging/turn_message863.go:1–22`. Keep the safety checks. The [turn contract](02-turn-lifecycle.md) stands on its own.
 
 **Owner decisions only** — scope freeze and release, authorized models and funding, profile and account, visible launches, persistent grants, isolation posture, memory retention, external data transfer, media delivery exceptions and any budget extension. Absence of consent leaves the capability unavailable.
+
+## Reading order
+
+[01 Inventory](01-current-state.md) · [02 Turn](02-turn-lifecycle.md) · [03 Tools and measurements](03-tool-system.md) · [04 Providers](04-provider-layer.md) · [05 Memory](05-memory-and-context.md) · [06 Control](06-browser-and-desktop.md) · [07 Permissions](07-security-and-permissions.md) · [08 Operations](08-subsystems.md) · [09 Acceptance](09-eval-and-acceptance.md) · [10 Migration](10-migration-plan.md) · [11 Comparison](11-comparison.md)

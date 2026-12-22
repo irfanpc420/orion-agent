@@ -50,3 +50,16 @@ The named test files are anchors. Replace assertions that require a retired lexi
 Run independent infrastructure preparation early when it unblocks a B slice. For example, use C1 enforcement before real budget acceptance and C3/C4 observers before claiming B3/B4 live success. A slice can retire code in staging while the unqualified feature remains disabled in the owner canary. The owner-facing release waits for chapter 09.
 
 **Do not build yet.** Windows driver implementations need a proven Linux contract and access to a Windows test seat. TypeScript desktop/web UI and rooms add delivery and permission surfaces before the single-message flow is reliable. No extra chat channels, multi-host automatic failover, vector service, self-editing skills, always-on second model or generic autonomous shell fallback. The near-term win is one proven daily task per vertical slice.
+
+## Decisions reserved to Irfan
+
+|Decision|Recommended starting boundary|Until the owner decides|
+|---|---|---|
+|Freeze, scope changes, release window and rollback authority|Stabilize the three owner workflows first. Atlas controls promotion of a verified candidate|No autonomous scope expansion or production deployment|
+|Provider set, local processing, paid funds and failover|Qualify the currently authorized route before adding a second|No new vendor, spend or fallback destination|
+|Login grace and spend limits|Keep the ordinary limit unless a single task receives explicit grace|Stop before exceeding the allowed projection|
+|Browser pairing, private account, final cancellation, visible launch|Dedicated paired profile and a specific consequence preview|Read-only or blocked when authority is missing|
+|Isolation posture, persistent approvals and network access|Preserve explicit choices, prefer narrow operations over unrestricted process access|No new persistent grant or silent isolation change|
+|Memory scope, transcript retention, vault and backup recovery|Keep only necessary operational state and review personal facts individually|No new durable personal learning or unapproved exports|
+|Media, voice and vision destinations or extra Telegram delivery|Strict one-message mode and local processing where possible|No extra automatic send and no unapproved remote media|
+|Device handover, proactive rules, external extensions|Single poller on an explicitly selected device and opt-in jobs|No competing poller, autonomous installation or new notification channel|
