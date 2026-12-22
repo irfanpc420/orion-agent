@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -113,4 +114,52 @@ func TestProviderRouting(t *testing.T) {
 			t.Fatal("out-of-scope reveal")
 		}
 	})
+}
+
+// The prior provider's reported prompt is not the next request: old
+// screenshots may have been evicted and schemas may have changed. The
+// model-led path must decide at the physical call boundary, not from
+// the old projection, while still refusing a truly unaffordable call.
+func TestProviderRoutingProjectsActualNextRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ceiling, calls int
+	}{
+		{"affordable changed request", 30000, 2},
+		{"unaffordable next request", 18001, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := deferralTestAgent(t)
+			a.cfg.ProviderRouting = true
+			a.cfg.PerTurnTokenCeiling = tc.ceiling
+			p := &fakeProvider{chatFn: func(call int, req model.ChatRequest) (*model.ChatResponse, error) {
+				if call == 1 {
+					r := toolCallResponse("search", "tool_search", `{"query":"datetime"}`)
+					r.Usage = model.Usage{PromptTokens: 18000, TotalTokens: 18000}
+					return r, nil
+				}
+				if !defNameSet(req.Tools)["datetime"] {
+					t.Fatal("reveal missing from the next request")
+				}
+				if got := estimateTurnPlan(req.Messages, req.Tools, 0, 0).EstPromptTokens; got >= 12000 {
+					t.Fatalf("fixture should be affordable: estimate %d", got)
+				}
+				return textResponse("complete"), nil
+			}}
+			a.provider = p
+			out, err := a.Run(context.Background(), "Find the current time")
+			if p.chatCalls != tc.calls {
+				t.Fatalf("provider calls %d, want %d; reply %q error %v", p.chatCalls, tc.calls, out, err)
+			}
+			if tc.calls == 2 && (err != nil || out != "complete") {
+				t.Fatalf("affordable request blocked: %q %v", out, err)
+			}
+			if tc.calls == 1 {
+				var stop *TurnCeilingError
+				if !errors.As(err, &stop) {
+					t.Fatalf("want ceiling stop, got %v", err)
+				}
+			}
+		})
+	}
 }

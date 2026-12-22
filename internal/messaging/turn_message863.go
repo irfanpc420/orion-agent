@@ -149,11 +149,13 @@ func (o *turnMessage863) editPlain(_ int64, text string) error {
 func (o *turnMessage863) finalPlain(text string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.finalised {
+	if o.finalised || text == "" {
+		// An empty final delivers nothing; it must not burn the
+		// owner message (Vega turnmsg863 probe residual).
 		return false
 	}
 	o.finalised = true
-	if o.msgID == 0 || text == "" {
+	if o.msgID == 0 {
 		return false
 	}
 	return o.g.deliverAnswer(o.ctx, o.chatID, o.msgID, text) == nil

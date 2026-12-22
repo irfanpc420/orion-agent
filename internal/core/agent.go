@@ -1525,7 +1525,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 				return answer, nil
 			}
 		}
-		if step > 0 && !forceFinalStep {
+		if !providerRouting && step > 0 && !forceFinalStep {
+			// Legacy projection only. Model-led routing builds its request
+			// first and checks that exact estimate at the physical call
+			// boundary below, including retries. The previous reported
+			// prompt may be larger than the current request.
 			// Hard budget stop (r384): projected cost (used +
 			// next prompt estimate incl. appended tool results)
 			// reaching the effective ceiling stops the turn
