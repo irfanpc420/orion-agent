@@ -204,3 +204,37 @@ func TestVisionAndChildLegsRecorded860(t *testing.T) {
 		t.Errorf("side fold = %d, want 600 (vision still folds into turn total)", got)
 	}
 }
+
+func TestAttemptReservations(t *testing.T) {
+	var a *Agent
+	primary := &namedScriptProvider{name: "primary", chatFn: func(_ int, _ model.ChatRequest) (*model.ChatResponse, error) {
+		snap := a.budgetLedger().Snapshot(a.currentBudgetTask())
+		if snap.Outstanding != 1 || snap.ByLeg[BudgetLegMain] <= 0 {
+			t.Fatal("outbound main call was not reserved")
+		}
+		return nil, &model.APIError{Provider: "primary", Status: 429, Body: "rate limited"}
+	}}
+	fallback := &namedScriptProvider{name: "fallback", chatFn: func(_ int, _ model.ChatRequest) (*model.ChatResponse, error) {
+		snap := a.budgetLedger().Snapshot(a.currentBudgetTask())
+		if snap.Outstanding != 1 || snap.Unknown != 1 || snap.ByLeg[BudgetLegRetry] <= 0 {
+			t.Fatal("missing retry or unknown receipt")
+		}
+		r := textResponse("ok")
+		r.Usage = model.Usage{TotalTokens: 40, Source: model.UsageSourceProvider}
+		return r, nil
+	}}
+	a = deferralTestAgent(t)
+	a.provider = primary
+	a.SetFallbackChain(testChain(t, map[string]*namedScriptProvider{"primary": primary, "fallback": fallback}, "primary", "fallback"))
+	answer, end, err := runWithTurnFinished(t, a, "hello")
+	if err != nil || answer != "ok" {
+		t.Fatalf("retry: %v", err)
+	}
+	snap := a.budgetLedger().Snapshot(a.currentBudgetTask())
+	if !end.UsageUnknown || end.Usage.TotalTokens != 40 || snap.Outstanding != 0 || snap.Unknown != 1 || snap.ByLeg[BudgetLegRetry] != 40 || snap.Charged != snap.ByLeg[BudgetLegMain]+40 {
+		t.Fatal("retry accounting lost, duplicated or treated missing usage as free")
+	}
+	if got := a.ceilingUsedSoFar(end.Usage); got != snap.Charged {
+		t.Fatalf("ceiling used=%d ledger=%d", got, snap.Charged)
+	}
+}

@@ -168,7 +168,7 @@ type checkCtx struct {
 	// evalDepth bounds recursive checking of eval'd code
 	// (a self-referential eval variable must not loop).
 	evalDepth int
-	// After eval, positional bases may derive from generated assignments.
+	// After eval with a substituted command, positional bases may derive from generated assignments.
 	evaluated bool
 	// substDepth bounds command/process substitution nesting
 	// in recursive checking (round 11 P2, perf): past
@@ -5356,9 +5356,6 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 			return true
 		}
 		ctx.funcs = capture.funcs
-		if len(seg.toks) > 0 && filepath.Base(seg.toks[0]) == "eval" {
-			ctx.evaluated = true
-		}
 		segCtx := wrapperChdirCtx(seg.toks, vars, ctx)
 		// An eval command that continued after a producer
 		// substitution (`eval "$(echo 'cat')"'

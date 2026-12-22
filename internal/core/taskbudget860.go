@@ -308,12 +308,6 @@ func (a *Agent) nextBudgetLegID860(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, n)
 }
 
-// recordMainUsage860 books one main-loop step's usage.
-func (a *Agent) recordMainUsage860(step int, u model.Usage) {
-	a.budgetLedger().Record(a.currentBudgetTask(), BudgetLegMain,
-		fmt.Sprintf("main-step-%d", step), u)
-}
-
 // recordToolUsage860 books tool-incurred spend (aux vision):
 // ledger leg vision, plus the existing side fold so the turn
 // total carries it exactly as before.

@@ -245,11 +245,10 @@ func TestDocsTruthTokenDocLabels(t *testing.T) {
 }
 
 // Item 13: quick-start footer wording matches FormatFooter
-// (tokens + cache hit, plus the routed model on custom
-// aggregator turns; footerdocs534).
+// (tokens + cache hit only).
 func TestDocsTruthFooterWording(t *testing.T) {
 	quick := docsTruthDoc(t, filepath.Join("docs", "quick-start.md"))
-	docsTruthWant(t, "docs/quick-start.md", quick, "footer shows tokens + cache hit, plus the routed model on custom aggregator turns")
+	docsTruthWant(t, "docs/quick-start.md", quick, "footer shows tokens + cache hit only")
 	docsTruthForbid(t, "docs/quick-start.md", quick, "footer (model")
 	docsTruthForbid(t, "docs/quick-start.md", quick, "footer names the model")
 	docsTruthForbid(t, "docs/quick-start.md", quick, "hide that segment")

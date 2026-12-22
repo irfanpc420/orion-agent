@@ -82,15 +82,11 @@ the 27-command `/` menu below. Use `oriond` for a bot that answers
 While a turn runs, the bot streams a live "💻 terminal" card into
 the chat (one message, edited in place): each tool call appears as
 a block with its command, file writes as ✍️ lines, repeats collapse
-to (×N). Displayed commands are redacted, so secrets never leak
-into the chat. The final reply is a structured message in your
-language, with a runtime footer — the footer shows tokens +
-cache hit, plus the routed model on custom aggregator turns
-(steps, duration and trust state are recorded in
-the daemon
-turn log, not shown in the footer; `footer_trust_state` now controls
-only that log stamp), which you can toggle with `/footer`. On
-`oriond`, the `/` menu offers 27 commands
+to (×N). Orion redacts commands before display. At completion the
+same message shows the answer. The footer shows tokens + cache hit only.
+Use `/footer` to toggle it. Missing receipts show UNKNOWN. Estimates
+carry an (est.) label. Route and trust diagnostics stay in the daemon
+turn log. On `oriond`, the `/` menu offers 27 commands
 (`/help`, `/new`, `/sessions`, `/resume`, `/stop`, `/status`, `/model`,
 `/usage`, `/budget`, `/busy`, `/voice`, `/watch`, `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
 `/save`, `/restart`, `/rules`, `/whoami`, `/footer`, `/memory`, `/skills`, `/location`, `/access`); per-chat
@@ -151,8 +147,7 @@ alias named `auto` still wins). `/model` explains which target
 concrete model behind the virtual route, as reported by the
 provider, listing every serving model on a multi-step turn — is
 recorded in the daemon turn log and `/usage`; the reply footer
-shows tokens + cache hit, plus the routed model on custom
-aggregator turns. Usage is recorded
+shows tokens + cache hit only. Usage is recorded
 per (provider, serving model)
 step bucket, so each step is priced at its own model's rate.
 
@@ -170,7 +165,7 @@ fresh binaries in `bin/`.
 
 Reference **target** from test discovery and expected skips. Check the job inventory for observed results.
 
-42/42 packages, 5,539 tests total (5,535 passing, 0 failing, 4 skipped in the reference environment)
+42/42 packages, 5,541 tests total (5,537 passing, 0 failing, 4 skipped in the reference environment)
 (recount in the working tree after the Audit 22 fix batch, the
 provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12, and the M-E2 input scroll+drag ops, 2026-12-12, and the M-E3 input key chords, 2026-12-12, and the M-E2/E3 review fix round 1, 2026-12-12, and the M-E3 review fix round 2, 2026-12-12, and the M-E7 multi-agent rooms, 2026-12-12, and the M-E7 review fix round 1, 2026-12-12, and the M-E1 Discord channel adapter, 2026-12-12, and the M-F4 cron_once one-shot jobs, 2026-12-12, and the M-F7 per-job cron timezone, 2026-12-12, and the M-F8 dedicated error log, 2026-12-12, and the M-F8 review fix round 1, 2026-12-12, and the M-F6 screenshot Wayland backend chain, 2026-12-12, and the M-F6 review fix rounds 1-2, 2026-12-12, and the M-F3 symlink denylist + M-F9 persistent approval cards, 2026-12-12, and the P0 #9 Telegram auth fail-closed + explicit owner, 2026-12-12, and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes, 2026-12-12, and the P0 #3 calculator unary-minus/power precedence fix, 2026-12-12, and the P0 #5 MCP-delimiter follow-up, 2026-12-12, and the M-G1 failure-trace baseline + golden set, 2026-12-12, and the M-I2 hybrid retrieval + fix round 1, 2026-12-12, and the M-I1 memory write pipeline + M-I4 skill lifecycle merge reconcile, 2026-12-13; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 The reference environment is the CI shape: ubuntu-24.04, Go taken

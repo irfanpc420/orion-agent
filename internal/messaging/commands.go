@@ -1344,7 +1344,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 				return fmt.Sprintf("❌ %v", err), nil
 			}
 			if stats != nil && env.Session(env.ChatID).FooterEnabled {
-				reply += "\n\n" + FormatFooter(stats)
+				reply += "\n\n" + OwnerFooter(stats)
 			}
 			return reply, nil
 		},
@@ -1611,13 +1611,13 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 
 	r.Register(Command{
 		Name:        "footer",
-		Description: "Toggle the runtime footer on final replies (tokens + cache hit, plus the routed model on custom aggregator turns)",
+		Description: "Toggle the runtime footer on final replies (tokens + cache hit only)",
 		Handler: func(ctx context.Context, env *CommandEnv, args string) (string, error) {
 			chatID := env.ChatID
 			switch strings.ToLower(strings.TrimSpace(args)) {
 			case "":
 				state := onOff(env.Session(chatID).FooterEnabled)
-				return fmt.Sprintf("Footer: %s.\nThe footer is the line appended to final replies: “— <tokens> tokens”, plus “(prompt <N>, <M> cached)” when the provider reported a cache hit, and the routed model on custom aggregator turns. Steps, duration, sandbox and redaction stay in the daemon turn log, not in the reply.\nUse /footer on or /footer off to change it.", state), nil
+				return fmt.Sprintf("Footer: %s.\nThe footer shows tokens + cache hit only. A missing usage receipt shows UNKNOWN. Estimated totals are marked (est.). Route details and step counts stay in the turn log.\nUse /footer on or /footer off to change it.", state), nil
 			case "on", "off":
 				on := args == "on"
 				if err := env.SetFooter(chatID, on); err != nil {

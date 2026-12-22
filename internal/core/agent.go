@@ -779,7 +779,9 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		if finalServingModel == "" {
 			finalServingModel = servingModelOr(servingModel, a.configuredModelFor(a.getProvider()))
 		}
+		receipts := a.budgetLedger().Snapshot(a.currentBudgetTask())
 		a.emit(ProgressEvent{
+			UsageUnknown:    !receipts.Known || receipts.Outstanding > 0,
 			Kind:            EventTurnFinished,
 			Step:            lastStep,
 			Duration:        time.Since(turnStart),
@@ -1649,7 +1651,12 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		var resp *model.ChatResponse
 		var err error
 		var provider model.Provider
-		for {
+		// Reserve every physical call at this boundary. A failover is a
+		// new attempt even though it reuses the same plan and tool results.
+		estimate := estimateTurnPlan(req.Messages, req.Tools, 0, 0).EstPromptTokens
+		ledger := a.budgetLedger()
+		task := a.currentBudgetTask()
+		for attempt := 0; ; attempt++ {
 			stepCtx, cancel := context.WithTimeout(ctx, a.timeout())
 			provider = a.getProvider()
 			if provider == nil {
@@ -1666,12 +1673,43 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 					return streamFn(chunk)
 				}
 			}
+			leg := BudgetLegMain
+			if attempt > 0 {
+				leg = BudgetLegRetry
+			}
+			if attempt > 0 || providerRouting {
+				used, ceiling := a.ceilingUsedSoFar(usage), a.effectiveTurnCeiling(flowActive)
+				if simpleBrowserFlow && a.simpleBrowserBudgetActive() {
+					ceiling = simpleBrowserBudgetTokens
+				}
+				if ceiling > 0 && saturatingAdd(used, estimate) >= ceiling {
+					cancel()
+					stop := &TurnCeilingError{Used: used, Ceiling: ceiling, Messages: append([]model.Message(nil), messages...)}
+					finishTurn(stop)
+					return "", stop
+				}
+			}
+			reservation := ledger.Reserve(task, leg, a.nextBudgetLegID860(string(leg)), estimate)
 			if stream {
 				resp, err = provider.Stream(stepCtx, req, callFn)
 			} else {
 				resp, err = provider.Chat(stepCtx, req)
 			}
 			cancel()
+			if resp == nil {
+				ledger.Reconcile(reservation, nil)
+			} else {
+				ledger.Reconcile(reservation, &resp.Usage)
+				if err != nil {
+					// A failed stream can still have a measured bill. Success
+					// is accumulated once below, outside the attempt loop.
+					spent := sanitiseSideUsage(resp.Usage)
+					addUsageSaturating(&usage, spent)
+					u := usageByProvider[provider.Name()]
+					addUsageSaturating(&u, spent)
+					usageByProvider[provider.Name()] = u
+				}
+			}
 			if err == nil {
 				break
 			}
@@ -1750,7 +1788,6 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			}
 		}
 		usage.Add(resp.Usage)
-		a.recordMainUsage860(step, resp.Usage)
 		// Remember this step's prompt size for the next step's
 		// ceiling projection. A provider reporting only a total
 		// contributes that total (slight overestimate,

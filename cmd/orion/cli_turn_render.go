@@ -11,7 +11,7 @@ import (
 
 // renderCLITurn renders one CLI turn for the terminal: the reply
 // plus the same tokens+cache footer Telegram appends
-// (messaging.FormatFooter, format unchanged), so a CLI proof
+// (messaging.OwnerFooter), so a CLI proof
 // turn — e.g. launch Downloads and verify — carries its token
 // count in the CLI output itself instead of only in the turn
 // log. A graceful stop (per-turn ceiling, fail loop, max steps)
@@ -21,7 +21,7 @@ import (
 // the error, so the exit code stays honest. Any other error
 // renders "" and is reported by the caller exactly as before.
 func renderCLITurn(reply string, stats *core.TurnStats, err error) string {
-	footer := messaging.FormatFooter(stats)
+	footer := messaging.OwnerFooter(stats)
 	if err == nil {
 		if footer == "" {
 			return reply

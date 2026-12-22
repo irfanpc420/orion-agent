@@ -1623,7 +1623,7 @@ func newRulesCommandEnvWithGateway(a *app.App, gw *messaging.TelegramGateway) *m
 //
 // The handler returns turn stats, so CLI turns gain oriond parity
 // on the terminal card + footer: PollStream feeds emit into the
-// live card and appends FormatFooter(stats) to the reply. That is
+// live card and appends OwnerFooter(stats) to the reply. That is
 // a deliberate, accepted user-visible change to every CLI-path
 // turn (coordinator decision for the F-V1 fix), not an accident
 // of the signature change: the CLI has no session store, so unlike

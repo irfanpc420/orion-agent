@@ -59,7 +59,7 @@ import (
 //     text already streamed, the streamed message's final state is
 //     the partial text plus the error note instead.
 //   - When the handler returns stats != nil, the footer from
-//     FormatFooter(stats) is appended to the reply; nil stats means
+//     OwnerFooter(stats) is appended to the reply; nil stats means
 //     no footer. An empty reply sends nothing (unless partial text
 //     already streamed, which is then marked stopped).
 //   - A transient GetUpdates error backs off (1s, doubling to a 5s max)
@@ -1106,7 +1106,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if turnOwner.finalPlain(text) {
 				return
 			}
-			g.sendFinalReply(ctx, chatID, label, text)
+			if err := g.deliverAnswer(ctx, chatID, 0, text); err != nil {
+				g.logf("telegram poll: %s to chat %d failed: %v", label, chatID, err)
+			}
 		}
 		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) bool {
 			if herr != nil {
@@ -1125,7 +1127,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					}
 					text += fmt.Sprintf("\n\n⚠️ Turn stopped at the per-turn token ceiling (%d used, ceiling %d) before further spend. 'continue' বললে নতুন turn-এ আবার শুরু করব।", ceilErr.Used, ceilErr.Ceiling)
 					if stats != nil {
-						text += "\n\n" + FormatFooter(stats)
+						text += "\n\n" + OwnerFooter(stats)
 					}
 					deliverFinal863(stream, text, "token-ceiling partial findings")
 					return false
@@ -1136,7 +1138,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						text := "⚠️ Provider error — partial findings:\n\n" + summary +
 							"\n\n⚠️ The model provider failed on the final step; the findings above are what the tools already gathered. 'continue' বললে আবার চেষ্টা করব।"
 						if stats != nil {
-							text += "\n\n" + FormatFooter(stats)
+							text += "\n\n" + OwnerFooter(stats)
 						}
 						deliverFinal863(stream, text, "provider-error partial findings")
 						return false
@@ -1148,7 +1150,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						text := "⏱ Step budget শেষ — partial findings:\n\n" + summary +
 							"\n\n⚠️ Turn stopped at max steps. 'continue' বললে এখান থেকে আবার শুরু করব।"
 						if stats != nil {
-							text += "\n\n" + FormatFooter(stats)
+							text += "\n\n" + OwnerFooter(stats)
 						}
 						deliverFinal863(stream, text, "max-steps partial findings")
 						return false
@@ -1190,7 +1192,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 			reply, report, audioDelivered := g.deliverMedia(ctx, chatID, reply)
 			if stats != nil {
-				reply += "\n\n" + FormatFooter(stats)
+				reply += "\n\n" + OwnerFooter(stats)
 			}
 			if report != "" {
 				reply += "\n\n" + report

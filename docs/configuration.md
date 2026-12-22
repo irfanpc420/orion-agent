@@ -331,8 +331,7 @@ needs more steps continues. Set `soft_step_budget` to any
 **negative** value to turn it off (no notice, no escalation). A
 value at or past `max_steps` disables it effectively too — its
 notice could never fire before the hard cap ends the turn. The
-reply footer shows tokens + cache hit, plus the routed model
-on custom aggregator turns; steps, the pre-turn
+reply footer shows tokens + cache hit only. Steps, the pre-turn
 estimate and the effective budget live in the turn-usage log,
 where the plan tags
 (`est_prompt=`, `soft_steps=`) are omitted when there is no plan

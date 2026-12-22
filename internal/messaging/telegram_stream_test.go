@@ -78,17 +78,19 @@ type streamFake struct {
 }
 
 type streamSent struct {
-	ChatID    int64  `json:"chat_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode"`
-	MsgID     int64  // message_id the fake returned
+	Entities  []finalEntity `json:"entities"`
+	ChatID    int64         `json:"chat_id"`
+	Text      string        `json:"text"`
+	ParseMode string        `json:"parse_mode"`
+	MsgID     int64         // message_id the fake returned
 }
 
 type streamEdit struct {
-	ChatID    int64  `json:"chat_id"`
-	MessageID int64  `json:"message_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode"`
+	Entities  []finalEntity `json:"entities"`
+	ChatID    int64         `json:"chat_id"`
+	MessageID int64         `json:"message_id"`
+	Text      string        `json:"text"`
+	ParseMode string        `json:"parse_mode"`
 }
 
 func (f *streamFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {

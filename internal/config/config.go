@@ -415,8 +415,7 @@ type Config struct {
 	// FooterTrustState, when set false, stops stamping the
 	// sandbox/redaction trust state onto turn stats (M-G5). The
 	// state is log-only now (turn log sandbox=/redaction= tags;
-	// the reply footer shows tokens + cache hit, plus the routed
-	// model on custom aggregator turns), so this
+	// the reply footer shows tokens + cache hit only), so this
 	// controls whether those log tags are written. Nil means ON.
 	FooterTrustState *bool `json:"footer_trust_state,omitempty"`
 

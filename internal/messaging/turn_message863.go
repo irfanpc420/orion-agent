@@ -156,15 +156,5 @@ func (o *turnMessage863) finalPlain(text string) bool {
 	if o.msgID == 0 || text == "" {
 		return false
 	}
-	chunks := splitMessage(text)
-	if err := o.g.EditMessageTextPlain(o.ctx, o.chatID, o.msgID, chunks[0]); err != nil {
-		return false
-	}
-	for _, chunk := range chunks[1:] {
-		if err := o.g.sendMessageOnce(o.ctx, o.chatID, chunk); err != nil {
-			o.g.logf("telegram turnmsg863: follow-up chunk send to chat %d failed: %v", o.chatID, err)
-			break
-		}
-	}
-	return true
+	return o.g.deliverAnswer(o.ctx, o.chatID, o.msgID, text) == nil
 }

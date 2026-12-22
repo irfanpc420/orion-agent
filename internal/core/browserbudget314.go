@@ -77,7 +77,7 @@ func (a *Agent) simpleBrowserBudgetActive() bool {
 }
 
 func (a *Agent) simpleBrowserUsedSoFar(usage model.Usage) int {
-	return saturatingAdd(a.ceilingUsedSoFar(usage), a.budgetLedger().OutstandingEstimate(a.currentBudgetTask()))
+	return a.ceilingUsedSoFar(usage)
 }
 
 // browserActionOf extracts the folded browser action from call
