@@ -642,10 +642,15 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// confirmation discipline and per-chat lock as handleMedia, so
 	// the ack cannot overtake a turn and a crash mid-ack
 	// re-delivers the share instead of confirming and losing it.
-	handleLocation := func(upd Update) {
+	handleLocation := func(upd Update, ticket int64) {
 		defer handlers.Done()
 		defer markDecided(upd.UpdateID)
 		defer func() { <-sem }()
+		// A chat mutex alone lets a later text update win the race to
+		// read the origin. Join the same FIFO as text before locking.
+		queue := g.ticketQueueFor(upd.Message.Chat.ID)
+		queue.wait(ticket)
+		defer queue.release(ticket)
 		lock := chatLock(upd.Message.Chat.ID)
 		lock.Lock()
 		defer lock.Unlock()
@@ -2136,7 +2141,8 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					// A shared location is consent, not content:
 					// stored per (chat, sender) with expiry and acked, never
 					// a turn (telegram_location.go).
-					go handleLocation(upd)
+					ticket := g.ticketQueueFor(upd.Message.Chat.ID).take()
+					go handleLocation(upd, ticket)
 				} else if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
 					go handleVoice(upd, mediaKind)
 				} else if mediaKind == "document" {
