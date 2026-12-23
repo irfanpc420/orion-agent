@@ -12,7 +12,7 @@ from aiohttp import web
 from playwright.async_api import async_playwright
 
 from bridge import PORT, TOOLS
-from configure import install
+from configure import install, upgrade
 from engine import Live, DEMO, origin
 from serve import build_app
 
@@ -39,6 +39,14 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(ValueError):
                 install(root)
+            saved = config.read_bytes()
+            upgrade(root)
+            adapter = root / "sandbox-mcp-live/work/orion_live.py"
+            adapter.write_text("# local customization")
+            with self.assertRaisesRegex(ValueError, "preserved"):
+                upgrade(root)
+            self.assertEqual(adapter.read_text(), "# local customization")
+            self.assertEqual(config.read_bytes(), saved)
 
 
 async def examine(case):

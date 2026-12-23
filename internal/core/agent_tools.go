@@ -181,6 +181,11 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// gate, hooks, journal, dispatch, and every echo from here.
 	tc.Name = permissions.NormalizeToolName(tc.Name)
 	p.tc = tc
+	if ctx.Value(liveRouteKey{}) == true && !isLiveAction(tc.Name) {
+		p.done, p.failed = true, true
+		p.result = tools.ToolResult{Text: "This task is bound to Orion Live. Use the offered Live actions or report that the session is unavailable."}
+		return p
+	}
 	// sanitiseReason routes a registry-bypassing error exit's
 	// untrusted text (hook output, gate denial reason, skill/plan
 	// stored-state text, the argument echo) through the same

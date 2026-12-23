@@ -36,6 +36,8 @@ class Live:
         self.demo = demo
         self.owner = True
         self.lock = asyncio.Lock()
+        self.changed = asyncio.Event()
+        self.taking = False
         self.pages = {}
         self.serial = 0
         self.active = None
@@ -52,6 +54,8 @@ class Live:
 
     def invalidate(self):
         self.epoch += 1
+        self.changed.set()
+        self.changed = asyncio.Event()
 
     def register(self, page):
         if page in self.pages.values():
@@ -59,8 +63,10 @@ class Live:
         self.serial += 1
         tab = self.serial
         self.pages[tab] = page
-        self.active = tab
-        self.invalidate()
+        # Unexpected popups must never steal an in-flight action or wait.
+        if self.active is None:
+            self.active = tab
+            self.invalidate()
 
         def navigation(frame):
             if self.page == page and frame == page.main_frame:
@@ -154,10 +160,11 @@ class Live:
         if new or self.page is None:
             if len(self.pages) >= 12:
                 raise ValueError("Tab limit reached")
-            await self.ctx.new_page()
+            opened = await self.ctx.new_page()
+            await self.switch(next(k for k, p in self.pages.items() if p is opened))
         page = self.page
         response = await page.goto(url, wait_until="domcontentloaded")
-        if not self.allowed(page.url):
+        if page is not self.page or not self.allowed(page.url):
             raise ValueError("Navigation left the approved sites.")
         return {"origin": origin(page.url), "http": response.status if response else None,
                 "tab": self.active}
@@ -173,6 +180,24 @@ class Live:
         if version != self.epoch:
             raise ValueError("Tab changed. Take another look.")
         return view
+
+    async def wait_visible(self, page, text):
+        # Wake immediately on navigation or owner takeover. A hidden match
+        # must not mask a later visible match.
+        changed, tab = self.changed, self.active
+        visible = page.get_by_text(text, exact=False).filter(visible=True).first
+        watch = asyncio.create_task(visible.wait_for(state="visible", timeout=5000))
+        interrupted = asyncio.create_task(changed.wait())
+        try:
+            await asyncio.wait((watch, interrupted), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (watch, interrupted):
+                task.cancel()
+            await asyncio.gather(watch, interrupted, return_exceptions=True)
+        if changed.is_set() or self.page is not page or self.taking:
+            raise ValueError("Context changed during wait. Check tabs and control.")
+        watch.result()
+        return {"visible": True, "tab": tab, "epoch": self.epoch}
 
     async def dispatch(self, name, args):
         if name == "status":
@@ -204,8 +229,7 @@ class Live:
         if name == "look":
             return await self.look(args)
         if name == "wait_text":
-            await page.get_by_text(args["text"], exact=False).first.wait_for(state="visible", timeout=5000)
-            return {"visible": True}
+            return await self.wait_visible(page, args["text"])
         if name in ("back", "scroll"):
             self.invalidate()
             if name == "back":
@@ -221,10 +245,16 @@ class Live:
         try:
             result = await handle.evaluate("(s, action) => s.act(action)", {"op": name, "args": args})
             if name in ("type", "select"):
-                await asyncio.sleep(0.25)
-                if self.epoch != version or not await handle.evaluate("(s, ref) => s.verify(ref)", args["ref"]):
-                    raise ValueError("Readback mismatch. Inspect manually before any retry.")
+                for delay in (0.1, 0.3, 0.5):
+                    await asyncio.sleep(delay)
+                    if (self.epoch != version
+                            or not await handle.evaluate("(s, ref) => s.verify(ref)", args["ref"])
+                            or self.epoch != version):
+                        raise ValueError("Readback mismatch. Inspect manually before any retry.")
                 result["verified"] = True
+                result["scope"] = "field readback only, verify the page outcome separately"
+            if page is not self.page or self.taking:
+                raise ValueError("Context changed after dispatch. Inspect before any retry.")
             return result
         finally:
             await self.clear()
@@ -235,7 +265,7 @@ class Live:
             raise ValueError("Local example running. Wait for owner control.")
         if name == "status":
             return self.status()
-        if self.lock.locked():
+        if self.taking or self.lock.locked():
             raise ValueError("Browser busy. No action queued.")
         async with self.lock:
             self.busy = True
@@ -245,6 +275,8 @@ class Live:
                 # Never send page content, browser logs or submitted values in errors.
                 msg = str(exc).splitlines()[0]
                 match = re.search(r"Error: (changed|ambiguous|stale|moving|covered|focus|wrong_type|invalid_choice|invalid_length)$", msg)
+                if args.get("keyboard") or args.get("pointer"):
+                    raise ValueError("Partial input possible. Check the active tab before any retry.") from None
                 if match:
                     raise ValueError("Target refused (" + match[1] + "). Use look again.") from None
                 raise ValueError("Browser state uncertain. Inspect the active tab before retrying.") from None
@@ -283,6 +315,18 @@ class Live:
 
     async def human(self, args):
         op = args["op"]
+        if op == "take":
+            self.taking = True
+            self.invalidate()
+            try:
+                # Never cancel an in-flight write and then silently replay it.
+                async with self.lock:
+                    self.owner = True
+                    self.last = "Manual control"
+                    await self.clear()
+                    return self.info()
+            finally:
+                self.taking = False
         async with self.lock:
             if op == "demo" and self.demo and self.owner and not self.demo_task:
                 self.owner = False
@@ -291,11 +335,11 @@ class Live:
                 return self.info()
             if op == "resume" and self.demo_task:
                 raise ValueError("Waiting for the demo to stop")
-            if op in ("take", "resume"):
+            if op == "resume":
                 self.invalidate()
                 await self.clear()
-                self.owner = op == "take"
-                self.last = "Manual control" if self.owner else "Orion ready"
+                self.owner = False
+                self.last = "Orion ready"
                 return self.info()
             if not self.owner or args.get("epoch") != self.epoch:
                 raise ValueError("Control or tab changed. Refresh the view.")

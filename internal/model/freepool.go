@@ -33,7 +33,7 @@
 //
 // Beyond Orion Core's static cascade (tool-capable first, largest
 // context, fixed cooldown): ranking is learned per model from
-// observed success rate, tool-turn success rate and latency EWMA
+// request success, structural tool-call validity and latency EWMA
 // with a neutral prior, so unseen models are explored after
 // proven ones and proven-bad ones sink. Cooldowns escalate on
 // consecutive failures and carry jitter. Attempts are bounded
@@ -817,8 +817,6 @@ func freePoolScore(st *freePoolModelStat, toolTurn bool) float64 {
 		success = float64(st.Successes+1) / float64(st.Attempts+2)
 		if st.ToolAttempts > 0 {
 			tool = float64(st.ToolSuccesses+1) / float64(st.ToolAttempts+2)
-		} else {
-			tool = success
 		}
 		if st.LatencyEWMAms > 0 {
 			latency = 1 / (1 + st.LatencyEWMAms/10000)
@@ -863,6 +861,15 @@ func (p *freePoolProvider) candidates(ctx context.Context, req ChatRequest, clie
 		return nil, poolError(ctx, fmt.Errorf("openrouter free pool: all %d eligible free model(s) are cooling down after failures: %w",
 			len(eligible), &APIError{Provider: "openrouter", Status: http.StatusTooManyRequests, Body: "free pool exhausted (all models cooling down)"}))
 	}
+	// Prefer this turn's last successful catalog ID after all cost, context,
+	// modality and cooldown checks. Never insert an ineligible model.
+	for i, m := range ranked {
+		if m.ID == req.PreferredFreeModel {
+			copy(ranked[1:i+1], ranked[:i])
+			ranked[0] = m
+			break
+		}
+	}
 	if len(ranked) > p.maxAttempts {
 		ranked = ranked[:p.maxAttempts]
 	}
@@ -890,7 +897,30 @@ func (p *freePoolProvider) statLocked(id string) *freePoolModelStat {
 	return st
 }
 
-func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolCalls int, dur time.Duration) {
+// Count only structurally valid tool responses. Text answers are neutral
+// for tool quality. Execution and downstream outcomes belong to the agent.
+func validPoolCalls(defs []ToolDefinition, calls []ToolCall) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, c := range calls {
+		found := false
+		for _, d := range defs {
+			if d.Name == c.Name {
+				found = true
+				break
+			}
+		}
+		var obj map[string]json.RawMessage
+		if !found || json.Unmarshal([]byte(c.Arguments), &obj) != nil || obj == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *freePoolProvider) recordSuccess(id string, defs []ToolDefinition, calls []ToolCall, dur time.Duration) {
+	valid := validPoolCalls(defs, calls)
 	p.state.mu.Lock()
 	defer p.state.mu.Unlock()
 	st := p.statLocked(id)
@@ -898,11 +928,13 @@ func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolCalls int
 	st.Successes++
 	st.ConsecutiveFails = 0
 	st.CooldownUntil = time.Time{}
-	if toolTurn {
+	if len(defs) > 0 && len(calls) > 0 {
 		st.ToolAttempts++
-		st.ToolSuccesses++
+		if valid {
+			st.ToolSuccesses++
+		}
 	}
-	if toolCalls > 0 {
+	if len(calls) > 0 {
 		st.ToolCallResponses++
 	}
 	ms := float64(dur.Milliseconds())
@@ -919,7 +951,7 @@ func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolCalls int
 // is at fault, not the model, so attempts/failures/escalation
 // must not be polluted by a bad credential. Cooldowns escalate
 // x2 per consecutive failure, capped, with ±20% jitter.
-func (p *freePoolProvider) recordFailure(id string, toolTurn bool, class FailoverClass, dur time.Duration) {
+func (p *freePoolProvider) recordFailure(id string, class FailoverClass, dur time.Duration) {
 	if class == FailoverAuth {
 		return
 	}
@@ -929,9 +961,6 @@ func (p *freePoolProvider) recordFailure(id string, toolTurn bool, class Failove
 	st.Attempts++
 	st.Failures++
 	st.ConsecutiveFails++
-	if toolTurn {
-		st.ToolAttempts++
-	}
 	st.LastErrorClass = class.String()
 	st.LastSeen = p.now()
 	base := p.cooldown
@@ -997,14 +1026,14 @@ func (p *freePoolProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResp
 	if err != nil {
 		return nil, err
 	}
-	toolTurn := len(req.Tools) > 0
 	var lastErr error
 	for _, m := range ranked {
 		start := p.now()
 		resp, err := p.subProvider(m.ID, client).Chat(ctx, req)
 		dur := p.now().Sub(start)
 		if err == nil {
-			p.recordSuccess(m.ID, toolTurn, len(resp.Message.ToolCalls), dur)
+			p.recordSuccess(m.ID, req.Tools, resp.Message.ToolCalls, dur)
+			resp.PoolModelID = m.ID
 			if resp.ServingModel == "" {
 				resp.ServingModel = m.ID
 			}
@@ -1018,7 +1047,7 @@ func (p *freePoolProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResp
 			return nil, poolError(ctx, fmt.Errorf("openrouter free pool: stopped after %d requests in one call (attempt bound x credential rotation cap): %w", freePoolMaxRequestsPerCall, err))
 		}
 		class := ClassifyProviderError(err)
-		p.recordFailure(m.ID, toolTurn, class, dur)
+		p.recordFailure(m.ID, class, dur)
 		if class == FailoverAuth {
 			return nil, poolError(ctx, err)
 		}
@@ -1044,7 +1073,6 @@ func (p *freePoolProvider) Stream(ctx context.Context, req ChatRequest, fn func(
 	if err != nil {
 		return nil, err
 	}
-	toolTurn := len(req.Tools) > 0
 	var lastErr error
 	for _, m := range ranked {
 		emitted := 0
@@ -1061,7 +1089,8 @@ func (p *freePoolProvider) Stream(ctx context.Context, req ChatRequest, fn func(
 		resp, err := p.subProvider(m.ID, client).Stream(ctx, req, wrapped)
 		dur := p.now().Sub(start)
 		if err == nil {
-			p.recordSuccess(m.ID, toolTurn, len(resp.Message.ToolCalls), dur)
+			p.recordSuccess(m.ID, req.Tools, resp.Message.ToolCalls, dur)
+			resp.PoolModelID = m.ID
 			if resp.ServingModel == "" {
 				resp.ServingModel = m.ID
 			}
@@ -1078,7 +1107,7 @@ func (p *freePoolProvider) Stream(ctx context.Context, req ChatRequest, fn func(
 			return nil, poolError(ctx, fmt.Errorf("openrouter free pool: stopped after %d requests in one call (attempt bound x credential rotation cap): %w", freePoolMaxRequestsPerCall, err))
 		}
 		class := ClassifyProviderError(err)
-		p.recordFailure(m.ID, toolTurn, class, dur)
+		p.recordFailure(m.ID, class, dur)
 		if class == FailoverAuth || emitted > 0 {
 			return nil, poolError(ctx, err)
 		}
@@ -1189,7 +1218,7 @@ func FreePoolUsageLines() []string {
 			shown++
 			line := fmt.Sprintf("  %s: %d/%d ok", rec.Model, rec.Successes, rec.Attempts)
 			if rec.ToolAttempts > 0 {
-				line += fmt.Sprintf(", tools %d/%d", rec.ToolSuccesses, rec.ToolAttempts)
+				line += fmt.Sprintf(", valid tool responses %d/%d", rec.ToolSuccesses, rec.ToolAttempts)
 			}
 			if rec.LatencyEWMAms > 0 {
 				line += fmt.Sprintf(", ~%dms", int(rec.LatencyEWMAms))

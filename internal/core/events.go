@@ -271,10 +271,11 @@ type TurnStats struct {
 	// The footer breaks the hit out when reported and non-zero,
 	// so a cached turn reads "prompt X, Y cached" instead of
 	// hiding the saving inside the total.
-	CacheHitTokens int
-	CacheReported  bool
-	Steps          int // last step number
-	Duration       time.Duration
+	CacheHitTokens    int
+	CacheReported     bool
+	CachePromptTokens int
+	Steps             int // last step number
+	Duration          time.Duration
 	// MemoriesUsed counts the typed memories injected this turn
 	// (recall v2). Populated from the TurnFinished event's
 	// MemoriesUsed by the caller that builds the TurnStats

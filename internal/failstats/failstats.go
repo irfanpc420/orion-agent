@@ -109,6 +109,8 @@ type TurnRecord struct {
 	HasSubagent      bool
 	CacheReported    bool
 	HasCacheReported bool
+	CachePrompt      int
+	HasCachePrompt   bool
 	// Turn-log instrumentation (token-cut sizing): history-window
 	// fill at turn start (hist_tok, CountTokens estimate of the
 	// repaired recent window actually sent), recall items
@@ -298,6 +300,13 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 			rec.CacheReported = true
 		case "0":
 		default:
+			rec.Corrupt = true
+		}
+	}
+	if _, ok := kv["cache_prompt"]; ok {
+		rec.HasCachePrompt = true
+		rec.CachePrompt = num("cache_prompt")
+		if rec.CachePrompt > rec.Prompt || rec.Cached > rec.CachePrompt || (rec.CachePrompt > 0 && !rec.CacheReported) {
 			rec.Corrupt = true
 		}
 	}

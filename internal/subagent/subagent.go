@@ -710,7 +710,6 @@ func (m *Manager) Forget(id string) bool {
 // recorded, instead of living until the per-task timeout.
 func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.CancelFunc) {
 	defer m.wg.Done()
-	defer func() { <-m.sem }()
 	if cancel != nil {
 		defer cancel()
 	}
@@ -797,6 +796,10 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 	// disk (or queued, if the attempt failed not-landed).
 	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
 	_ = m.attemptPersistLocked()
+	// A caller returning from Wait can immediately start the next task.
+	// Release the slot before publishing completion, even if a finish
+	// listener blocks. Shutdown still joins this goroutine through wg.
+	<-m.sem
 	close(entry.done)
 	m.mu.Unlock()
 	// S3c: a finished task is the idle-handoff trigger.

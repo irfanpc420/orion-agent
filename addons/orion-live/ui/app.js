@@ -48,6 +48,11 @@ function render(s){
   $("empty").textContent=!current?"Open an approved address":current.origin==="blank"?"Ready for navigation":"Updating view…";
 }
 function action(op,more={}){
+  if(["click","wheel","key","text"].includes(op) &&
+     (screenView.hidden || frameEpoch!==state?.epoch || Date.now()-frameTime>1000)){
+    notice(Error("Waiting for a fresh frame. Try again once the page is visible."));
+    return;
+  }
   const epoch=(op==="open"||op==="switch"||op==="close"||op==="demo")?state?.epoch:frameEpoch;
   if(!state || (!["take","resume"].includes(op) && state.control!=="owner")) return;
   $("notice").textContent="";
@@ -57,6 +62,7 @@ function action(op,more={}){
   }).catch(notice);
 }
 async function refresh(){
+  const started=performance.now();
   try{
     const s=await send("/owner",{op:"state"});
     if(!state || s.epoch>=state.epoch) render(s);
@@ -65,7 +71,7 @@ async function refresh(){
       if(res.status===200){
         const epoch=Number(res.headers.get("X-Frame-Epoch"));
         const blob=await res.blob();
-        if(epoch===state.epoch){
+        if(epoch===state.epoch && performance.now()-started<1000){
           const url=URL.createObjectURL(blob);
           screenView.src=url;
           if(lastURL)URL.revokeObjectURL(lastURL);
@@ -75,13 +81,14 @@ async function refresh(){
         }
       }
     }
-    if(Date.now()-frameTime>4000) screenView.hidden=true;
+    if(Date.now()-frameTime>1000) screenView.hidden=true;
   }catch(e){
     notice(e);screenView.hidden=true;$("control").disabled=true;
     $("badge").textContent="Disconnected";
     if(!key)return;
   }
-  setTimeout(refresh,document.hidden?1200:210);
+  // One capture at a time, paced from the start of the previous frame.
+  setTimeout(refresh,document.hidden?1000:Math.max(12,80-(performance.now()-started)));
 }
 $("play").onclick=()=>action("demo");
 $("control").onclick=()=>action(state.control==="owner"?"resume":"take");

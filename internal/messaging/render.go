@@ -68,6 +68,9 @@ func FormatFooter(stats *core.TurnStats) string {
 	}
 	if stats.CacheReported {
 		tokens += fmt.Sprintf(" (prompt %s, %s cached)", formatThousands(stats.PromptTokens), formatThousands(stats.CacheHitTokens))
+		if stats.CachePromptTokens > 0 && stats.CachePromptTokens < stats.PromptTokens {
+			tokens += fmt.Sprintf(" (cache data for %s prompt tokens)", formatThousands(stats.CachePromptTokens))
+		}
 	}
 	// hcnauto515/523: a custom aggregator turn names the routed
 	// model (provider/model, consistent with the /model card) —

@@ -4,7 +4,10 @@
   const compact = s => String(s || "").trim().replace(/\s+/g, " ");
   const locationAtRead = location.href;
   const selector = 'input,textarea,select,button,a[href],[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true]';
+  const outer = root => root.host || root.defaultView?.frameElement;
   const visible = el => {
+    const container = outer(el.getRootNode());
+    if (container && !visible(container)) return false;
     if (!el.isConnected || el.closest('[hidden],[inert],[aria-hidden=true]')) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 &&
@@ -12,7 +15,7 @@
   };
   const caption = el => {
     const ids = (el.getAttribute('aria-labelledby') || "").split(/\s+/);
-    const refer = ids.map(id => id ? document.getElementById(id)?.innerText : '').join(' ');
+    const refer = ids.map(id => id ? el.getRootNode().getElementById(id)?.innerText : '').join(' ');
     const labels = Array.from(el.labels || [], x => x.innerText).join(' ');
     const input = el.tagName === 'INPUT';
     const title = input && /^(button|submit|reset)$/.test(el.type) ? el.value : null;
@@ -21,12 +24,29 @@
             el.title, el.querySelector("img")?.alt, el.name].map(compact).find(Boolean) || "";
   };
   const kind = el => el.getAttribute("role") || (el.tagName === "INPUT" ? el.type : el.tagName.toLowerCase());
+  // Bind an action to the surrounding record. Keep this fingerprint
+  // inside the snapshot handle. Never return field values in a tool result.
+  const record = el => el.closest('tr,li,article,[role=row],[role=listitem],[data-id],[data-key]') || el.parentElement;
+  function context(el) {
+    const node = record(el);
+    if (!node) return "";
+    const text = [];
+    const walk = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walk.nextNode())) {
+      const parent = n.parentElement;
+      if (parent && !el.contains(parent) &&
+          !parent.closest("script,style,input,textarea,select,[contenteditable],[hidden]"))
+        text.push(compact(n.nodeValue));
+    }
+    return [node.id, node.getAttribute("data-key"), node.getAttribute("data-id"), text];
+  }
   function identity(el) {
     return JSON.stringify([kind(el), caption(el), el.id, el.name, el.type, el.href,
       el.form?.action, el.form?.id, el.getAttribute("autocomplete"), el.getAttribute("data-id"),
       el.closest('[data-id]')?.getAttribute('data-id'), el.closest('fieldset')?.querySelector('legend')?.innerText,
       el.checked, el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.disabled,
-      el.getAttribute('aria-disabled'), el.readOnly]);
+      el.getAttribute('aria-disabled'), el.readOnly, context(el)]);
   }
   function restriction(el) {
     const name = caption(el);
@@ -43,7 +63,33 @@
       return "Owner confirmation";
     return "";
   }
-  const elements = () => Array.from(document.querySelectorAll(selector)).filter(visible);
+  // Same-origin documents only. Cross-origin and sandboxed frames
+  // have no accessible contentDocument. Closed roots stay private.
+  function elements() {
+    const found = [];
+    const roots = [document];
+    for (const root of roots) {
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+        if (el.tagName === "IFRAME" && el.contentDocument &&
+            (el.contentDocument.URL === "about:srcdoc" ||
+             el.contentDocument.location.origin === location.origin)) roots.push(el.contentDocument);
+        if (el.matches(selector) && visible(el)) found.push(el);
+      }
+    }
+    return found;
+  }
+  const scope = el => {
+    let root = el.getRootNode();
+    const path = [];
+    while (outer(root)) {
+      const host = outer(root);
+      path.push(host);
+      root = host.getRootNode();
+    }
+    return root === document ? path : null;
+  };
+  const storedValue = el => el.matches("input,textarea,select") ? el.value : null;
   const key = el => kind(el) + "\n" + caption(el).toLowerCase();
   const rows = elements();
   const counts = new Map();
@@ -55,7 +101,10 @@
     const reason = restriction(el) || (counts.get(key(el)) !== 1 ? "Ambiguous name" : "");
     if (reason) return {...state, manual: reason};
     const ref = "e" + prefix + String(i).padStart(2,"0");
-    refs.set(ref, {el, signature:identity(el), parent:el.parentNode});
+    const path = scope(el);
+    if (!path) return {...state, manual:"Detached context"};
+    if (path.length) state.scope = path.map(node => node.tagName.toLowerCase());
+    refs.set(ref, {el, path, signature:identity(el), parent:el.parentNode, value:storedValue(el)});
     if (el.tagName === 'SELECT') state.options = Array.from(el.options).slice(0,20).map(x => x.label.slice(0,80));
     if (el.matches('input[type=checkbox],input[type=radio]')) state.checked = el.checked;
     return {...state, ref};
@@ -73,10 +122,14 @@
     total:rows.length, text:text.slice(text_offset,text_offset+2200), more_text:text.length > text_offset + 2200};
   let expected;
   const fail = msg => { throw Error(msg); };
+  function attached(row) {
+    const path = scope(row.el);
+    return path && path.length === row.path.length && path.every((node,i) => node === row.path[i]);
+  }
   function guard(row, name) {
     if (!row || location.href !== locationAtRead) fail("stale");
     const {el, signature, parent} = row;
-    if (!visible(el) || parent !== el.parentNode || signature !== identity(el) ||
+    if (!attached(row) || storedValue(el) !== row.value || !visible(el) || parent !== el.parentNode || signature !== identity(el) ||
         caption(el) !== name || restriction(el)) fail("changed");
     if (elements().filter(x => key(x) === key(el)).length !== 1) fail("ambiguous");
     return el;
@@ -84,7 +137,20 @@
   function hit(el) {
     const b = el.getBoundingClientRect();
     const x = b.x + b.width / 2, y = b.y + b.height / 2;
-    const top = document.elementFromPoint(x,y);
+    const root = el.getRootNode();
+    const top = root.elementFromPoint(x,y);
+    // Check the projected point through each containing iframe or shadow host.
+    let px=x, py=y;
+    for (const host of scope(el) || []) {
+      if (host.tagName === "IFRAME") {
+        const rect = host.getBoundingClientRect();
+        if (Math.abs(rect.width-host.offsetWidth)>1 || Math.abs(rect.height-host.offsetHeight)>1)
+          fail("covered");
+        px += rect.left+host.clientLeft;
+        py += rect.top+host.clientTop;
+      }
+      if (host.getRootNode().elementFromPoint(px,py) !== host) fail("covered");
+    }
     if (!top || !(top === el || el.contains(top)) || (top !== el && top.closest(selector) !== el))
       fail("covered");
     return [x,y];
@@ -92,6 +158,7 @@
   async function act({op, args}) {
     const row = refs.get(args.ref);
     const el = guard(row, args.name);
+    const realm = el.ownerDocument.defaultView;
     el.scrollIntoView({behavior:"instant", block:"center", inline:"nearest"});
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     await frame();
@@ -104,37 +171,65 @@
     if (op === "click") {
       el.focus({preventScroll:true});
       hit(guard(row, args.name));
-      HTMLElement.prototype.click.call(el);
+      if (args.pointer) {
+        // Optional DOM events for widgets that require pointerdown. Never
+        // fall back to a second click or use a coordinate after mutation.
+        for (const phase of ["pointerdown","pointerup"]) {
+          if (!el.dispatchEvent(new realm.PointerEvent(phase, {
+            bubbles:true, composed:true, cancelable:true, pointerType:"mouse",
+            clientX:b[0], clientY:b[1], buttons:phase === "pointerdown" ? 1 : 0
+          }))) return {dispatched:true, verify:"Pointer event cancelled. Inspect before continuing."};
+          hit(guard(row, args.name));
+        }
+      }
+      realm.HTMLElement.prototype.click.call(el);
       return {dispatched:true, verify:"Use look to verify the outcome before continuing."};
     }
     if (op === "select") {
-      if (!(el instanceof HTMLSelectElement) || el.multiple) fail("wrong_type");
+      if (!(el instanceof realm.HTMLSelectElement) || el.multiple) fail("wrong_type");
       const choices = Array.from(el.options).filter(o => o.label === args.label && !o.matches(':disabled'));
       if (choices.length !== 1) fail("invalid_choice");
       el.selectedIndex = choices[0].index;
       expected = () => el.selectedOptions[0] === choices[0] && choices[0].label === args.label;
     } else {
-      if (!(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
+      if (!(el instanceof realm.HTMLTextAreaElement || (el instanceof realm.HTMLInputElement &&
           /^(text|search|url|tel|email)$/.test(el.type)))) fail("wrong_type");
       const next = (args.append ? el.value : "") + args.text;
       if ((el.maxLength >= 0 && next.length > el.maxLength) ||
           (el.tagName === "INPUT" && /[\r\n]/.test(next))) fail("invalid_length");
       el.focus({preventScroll:true});
-      if (document.activeElement !== el) fail("focus");
-      const ev = new InputEvent("beforeinput", {bubbles:true, cancelable:true, inputType:"insertText", data:args.text});
-      if (!el.dispatchEvent(ev) || document.activeElement !== el) fail("focus");
-      hit(guard(row, args.name));
-      const proto = el.tagName === "INPUT" ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, "value").set.call(el, next);
+      if (el.getRootNode().activeElement !== el) fail("focus");
+      if (args.keyboard && (args.text.length > 80 || /[\x00-\x1f\x7f]/.test(args.text))) fail("invalid_length");
+      const proto = el.tagName === "INPUT" ? realm.HTMLInputElement.prototype : realm.HTMLTextAreaElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+      const focused = () => el.getRootNode().activeElement === el;
+      let value = args.append ? el.value : "";
+      for (const text of (args.keyboard ? Array.from(args.text) : [args.text])) {
+        if (!focused()) fail("focus");
+        hit(guard(row, args.name));
+        if (args.keyboard && !el.dispatchEvent(new realm.KeyboardEvent("keydown",
+            {key:text, bubbles:true, composed:true, cancelable:true}))) fail("focus");
+        if (!focused()) fail("focus");
+        const ev = new realm.InputEvent("beforeinput", {bubbles:true, cancelable:true, inputType:"insertText", data:text});
+        if (!el.dispatchEvent(ev) || !focused()) fail("focus");
+        hit(guard(row, args.name));
+        value += text;
+        setter.call(el, value);
+        row.value = el.value;
+        el.dispatchEvent(new realm.InputEvent("input",
+          {bubbles:true, composed:true, inputType:"insertText", data:text}));
+        if (args.keyboard && focused() && el.isConnected)
+          el.dispatchEvent(new realm.KeyboardEvent("keyup", {key:text, bubbles:true, composed:true}));
+      }
       expected = () => el.value === next.replace(/\r\n?/g,"\n");
     }
-    el.dispatchEvent(new Event("input",{bubbles:true}));
-    if (el.isConnected) el.dispatchEvent(new Event("change",{bubbles:true}));
+    if (op === "select") el.dispatchEvent(new realm.Event("input",{bubbles:true}));
+    if (el.isConnected) el.dispatchEvent(new realm.Event("change",{bubbles:true}));
     return {dispatched:true};
   }
   function verify(ref) {
     const row = refs.get(ref);
-    return !!(row && row.el.isConnected && row.parent === row.el.parentNode &&
+    return !!(row && attached(row) && row.el.isConnected && row.parent === row.el.parentNode &&
               identity(row.el) === row.signature && location.href === locationAtRead && expected?.());
   }
   return {view, act, verify};
