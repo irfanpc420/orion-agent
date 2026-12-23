@@ -6,14 +6,9 @@ import (
 	"testing"
 )
 
-// footerdocs534 (Vega hcnauto523 residual 2): hcnauto515/523
-// added the custom aggregator routed-model footer leg, so any
-// wording claiming the footer is tokens + cache hit ONLY is
-// stale. Canonical wording: tokens + cache hit, plus the
-// routed model on custom aggregator turns. Historical
-// CHANGELOG/audit entries are dated records, not pinned here.
+// The owner-facing surfaces exclude routing and operational metadata.
 func TestFooterDocs534CanonicalWording(t *testing.T) {
-	const canonical = "tokens + cache hit, plus the routed model on custom aggregator turns"
+	const canonical = "tokens + cache hit only"
 	read := func(rel string) string {
 		return strings.ToLower(docsTruthNorm(docsTruthDoc(t, rel)))
 	}
@@ -27,44 +22,15 @@ func TestFooterDocs534CanonicalWording(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{
-		filepath.Join("docs", "quick-start.md"),
-		filepath.Join("docs", "configuration.md"),
-		filepath.Join("internal", "messaging", "commands.go"),
-		filepath.Join("internal", "config", "config.go"),
-		filepath.Join("internal", "core", "events.go"),
-		filepath.Join("internal", "app", "app.go"),
-		filepath.Join("internal", "app", "chats.go"),
-		filepath.Join("internal", "messaging", "footer_tokens_only_test.go"),
-		"docs_truth_test.go",
-		// footerdocs550 (Vega footerdocs534 residual 1): the same
-		// stale claim survived unqualified in these test comments
-		// and one secondary doc line.
-		filepath.Join("internal", "app", "turn_outcome_tool_errors_test.go"),
-		filepath.Join("internal", "messaging", "memory_v2_test.go"),
-		filepath.Join("internal", "messaging", "usage_cost_test.go"),
-		filepath.Join("internal", "messaging", "footer_trust_test.go"),
-		filepath.Join("internal", "messaging", "footer_turnplan_test.go"),
-		filepath.Join("internal", "messaging", "footer_usage_source_test.go"),
-		filepath.Join("docs", "cost-and-sessions.md"),
+		"docs/quick-start.md", "docs/configuration.md", "docs/cost-and-sessions.md",
+		"internal/messaging/commands.go", "internal/config/config.go", "internal/core/events.go",
+		"internal/app/app.go", "internal/app/chats.go", "docs_truth_test.go",
 	} {
-		got := read(rel)
-		for _, stale := range []string{
-			"only tokens + cache hit",
-			"tokens + cache hit only",
-			"shows only tokens",
-			"tokens-only footer",
-			"footer is tokens only",
-			"model at all, only its tokens",
-			"usual tokens+cache footer",
-		} {
+		got := strings.ReplaceAll(read(rel), "// ", "")
+		for _, stale := range []string{"routed model on custom aggregator turns", "footer names the model on custom", "(prompt <n>, <m> cached)"} {
 			if strings.Contains(got, stale) {
-				t.Errorf("%s still states stale footer claim %q", rel, stale)
+				t.Errorf("%s contains obsolete routing detail %q", rel, stale)
 			}
 		}
-	}
-	// The /footer handler reply must not claim the model always
-	// stays in the turn log: on custom turns it is in the reply.
-	if got := read(filepath.Join("internal", "messaging", "commands.go")); strings.Contains(got, "model, steps, duration, sandbox and redaction stay in the daemon turn log") {
-		t.Errorf("commands.go /footer reply still claims model always stays in the turn log")
 	}
 }

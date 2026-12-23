@@ -44,7 +44,7 @@ type fakeSessionServer struct {
 	subscribed326 map[string]bool // r326b: events from session.subscribe
 	verdicts      int             // network.fail/continueRequest calls recorded
 	contErr328    bool            // r328b: error reply to network.continueRequest
-	treeURLs875   []string        // r875: getTree context URLs (ctx-1..n); nil = default pair
+	treeURLs875   []string        // r875: getTree context URLs (ctx-1..n); nil = one controlled tab
 }
 
 func (f *fakeSessionServer) port(t *testing.T) int {
@@ -254,7 +254,6 @@ func (f *fakeSessionServer) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 			reply(map[string]any{"contexts": []map[string]any{
 				{"context": "ctx-1", "url": page, "children": []any{}},
-				{"context": "ctx-2", "url": "https://example.com/other", "children": []any{}},
 			}})
 		case "network.continueRequest":
 			if f.contErr328 {

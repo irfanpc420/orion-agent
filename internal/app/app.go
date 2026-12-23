@@ -1278,6 +1278,7 @@ func (a *App) HandleWithStats(ctx context.Context, input string) (string, *core.
 				ProviderUsage:      ev.ProviderUsage,
 				ServingUsage:       ev.ServingUsage,
 				ServingModels:      ev.ServingModels,
+				UsageUnknown:       ev.UsageUnknown,
 				UsageSource:        ev.UsageSource,
 				EstimatedTokens:    ev.EstimatedTokens,
 				UsageDelta:         ev.UsageDelta,
@@ -1313,8 +1314,7 @@ func (a *App) HandleWithStats(ctx context.Context, input string) (string, *core.
 // always on (security.RedactSecrets has no off switch), stamped
 // unless footer_trust_state=false. The state is log-only now
 // (turn log sandbox=/redaction= tags; the reply footer shows
-// tokens + cache hit, plus the routed model on custom
-// aggregator turns). Nil stats/config is a no-op.
+// tokens + cache hit only). Nil stats/config is a no-op.
 func (a *App) stampTrustState(stats *core.TurnStats) {
 	if stats == nil || a == nil || a.Config == nil {
 		return

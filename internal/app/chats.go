@@ -830,6 +830,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				ProviderUsage:      ev.ProviderUsage,
 				ServingUsage:       ev.ServingUsage,
 				ServingModels:      ev.ServingModels,
+				UsageUnknown:       ev.UsageUnknown,
 				UsageSource:        ev.UsageSource,
 				EstimatedTokens:    ev.EstimatedTokens,
 				UsageDelta:         ev.UsageDelta,
@@ -1045,8 +1046,7 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	}
 	// Footer slimming: model/steps/latency already ride this
 	// line; sandbox/redaction join them here (appended last)
-	// now that the user-facing footer shows tokens + cache hit,
-	// plus the routed model on custom aggregator turns.
+	// now that the user-facing footer shows tokens + cache hit only.
 	// Unstamped stats omit the tags, like planTags.
 	if stats.TrustState {
 		sandboxWord := "off"

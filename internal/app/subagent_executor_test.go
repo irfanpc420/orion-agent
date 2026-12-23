@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -333,18 +334,9 @@ func TestReadOnlyTypedSource(t *testing.T) {
 //     the child's own user message (its brief, as a turn) never
 //     appears there.
 //
-// The step budget is 100, not 10 (F-A6-P2-18): the parent polls
-// the non-blocking subagent_result tool in a tight loop — one
-// provider call per step, no sleep/yield between steps
-// (internal/core/agent.go) — so with the instant scripted
-// provider it burns its whole budget in <2 ms, while the child
-// task (a separate goroutine) needs 1.6–2.9 ms to finish. At 10
-// steps the parent hit "max steps exceeded" whenever the child
-// was not scheduled in time (GOMAXPROCS=1: 30/30 fails; under
-// load: 3/10). At 100 the parent polls until the child is done
-// (34–61 polls on one CPU) with margin to spare, and the test is
-// deterministic. This is a test-design race, not a product bug:
-// the production loop is unchanged.
+// Once the gate is open, wait on the manager rather than assuming
+// a child goroutine gets enough CPU during a fixed number of fake calls.
+// The parent still reads the actual result through subagent_result.
 func TestSubagentManagerEndToEndUsageAndIsolation(t *testing.T) {
 	runSubagentManagerEndToEnd(t, 100, 0)
 }
@@ -473,6 +465,13 @@ func runSubagentManagerEndToEnd(t *testing.T, maxSteps, minChildPolls int) int {
 							FinishReason: "stop",
 							Usage:        usage,
 						}, nil
+					}
+					if call >= minChildPolls {
+						waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						if _, err := mgr.Wait(waitCtx, id); err != nil {
+							return nil, fmt.Errorf("wait for child after gate: %w", err)
+						}
 					}
 					return &model.ChatResponse{
 						Message: model.Message{

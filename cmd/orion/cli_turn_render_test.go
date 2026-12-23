@@ -16,22 +16,22 @@ import (
 	"github.com/irfan/orion/internal/model"
 )
 
-func TestRenderCLITurnFooterUnchangedFormat(t *testing.T) {
+func TestRenderCLITurnOwnerFooter(t *testing.T) {
 	stats := &core.TurnStats{Tokens: 1240}
 	if got := renderCLITurn("Downloads folder is open (verified).", stats, nil); got != "Downloads folder is open (verified).\n\n— 1,240 tokens" {
 		t.Fatalf("renderCLITurn = %q, want reply + tokens footer", got)
 	}
 	stats = &core.TurnStats{Tokens: 10534, PromptTokens: 10530, CacheHitTokens: 10527, CacheReported: true}
 	got := renderCLITurn("done", stats, nil)
-	if !strings.HasSuffix(got, "— 10,534 tokens (prompt 10,530, 10,527 cached)") {
-		t.Fatalf("renderCLITurn cache footer = %q, want unchanged tokens+cache format", got)
+	if !strings.HasSuffix(got, "— 10,534 tokens · 10,527 cached") {
+		t.Fatalf("renderCLITurn cache footer = %q, want total and cache only", got)
 	}
 	// footer1179: a provider-REPORTED zero hit still shows the
 	// cache leg (exact r1178 live shape: cache_reported=1
 	// cached=0 rendered tokens only). Unreported stays above.
 	stats = &core.TurnStats{Tokens: 7084, PromptTokens: 6929, CacheHitTokens: 0, CacheReported: true}
 	got = renderCLITurn("done", stats, nil)
-	if !strings.HasSuffix(got, "— 7,084 tokens (prompt 6,929, 0 cached)") {
+	if !strings.HasSuffix(got, "— 7,084 tokens · 0 cached") {
 		t.Fatalf("renderCLITurn reported-zero cache footer = %q, want tokens+cache format", got)
 	}
 	// Innocent: no stats, no footer invented.

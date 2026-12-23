@@ -112,8 +112,8 @@ func TestCardFix1SpacedEditFailuresCapped(t *testing.T) {
 			cards++
 		}
 	}
-	if cards != 2 {
-		t.Fatalf("card sends = %d, want exactly 2 (creation + one capped fallback) under spaced edit failures", cards)
+	if cards != 1 {
+		t.Fatalf("card sends = %d, want exactly one progress message under spaced edit failures", cards)
 	}
 	fake.mu.Lock()
 	editCalls := fake.editCalls
@@ -206,11 +206,9 @@ func TestCardFix1BlockedCardSendDoesNotStallEmit(t *testing.T) {
 		t.Fatal("emit/sink stalled behind blocked card send (synchronous network I/O under locks)")
 	}
 	close(release)
-	// turnmsg863: final replaces the owner message in place.
 	waitFor(t, "final reply last after release", func() bool {
-		sent, edits, _ := fake.snapshot()
-		vis := visible863(sent, edits)
-		return len(vis) > 0 && vis[len(vis)-1].Text == "final after block"
+		sent := fake.visible()
+		return len(sent) > 0 && sent[len(sent)-1].Text == "final after block"
 	})
 }
 
@@ -253,38 +251,17 @@ func TestCardFix1LeftoverChildOrderingFinalLast(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	// turnmsg863: MAIN FINAL replaces the owner card message in
-	// place (position 0), LEFTOVER FINAL goes fresh after it.
 	waitFor(t, "leftover final last", func() bool {
-		sent, edits, _ := fake.snapshot()
-		vis := visible863(sent, edits)
-		return len(vis) > 0 && vis[len(vis)-1].Text == "LEFTOVER FINAL"
+		sent := fake.visible()
+		return len(sent) > 0 && sent[len(sent)-1].Text == "LEFTOVER FINAL"
 	})
-	sent, edits, _ := fake.snapshot()
-	vis := visible863(sent, edits)
-	mainIdx, leftoverIdx := -1, -1
-	for i, m := range vis {
-		switch m.Text {
-		case "MAIN FINAL":
-			mainIdx = i
-		case "LEFTOVER FINAL":
-			leftoverIdx = i
-		}
+	sent := fake.visible()
+	if len(sent) != 2 || sent[0].Text != "MAIN FINAL" || sent[1].Text != "LEFTOVER FINAL" {
+		t.Fatalf("expected main and leftover in display order, got %+v", sent)
 	}
-	if mainIdx < 0 || leftoverIdx < 0 || mainIdx > leftoverIdx {
-		t.Fatalf("final order wrong: MAIN at %d, LEFTOVER at %d (want main first, leftover last): %+v", mainIdx, leftoverIdx, vis)
-	}
-	// Child grep was folded into the card render shown before
-	// the finals replaced it.
-	folded := false
-	for _, m := range sent {
-		folded = folded || (strings.Contains(m.Text, "↳") && strings.Contains(m.Text, "grep"))
-	}
-	for _, e := range edits {
-		folded = folded || (strings.Contains(e.Text, "↳") && strings.Contains(e.Text, "grep"))
-	}
-	if !folded {
-		t.Fatalf("leftover child grep never folded into card; sent=%+v edits=%+v", sent, edits)
+	finalCard := fake.lastProgress()
+	if !strings.Contains(finalCard, "↳") || !strings.Contains(finalCard, "grep") {
+		t.Fatalf("final card = %q, want leftover child grep folded in before finals", finalCard)
 	}
 
 	// Late child after all finals: no card creation, no edit.
@@ -302,8 +279,8 @@ func TestCardFix1LeftoverChildOrderingFinalLast(t *testing.T) {
 }
 
 // Stopped (suppressed reply) with a card: the stopped note is a
-// fresh last message, not an in-place edit buried above the card.
-func TestCardFix1StoppedReplyFreshLastWithCard(t *testing.T) {
+// in place message, not an in-place edit buried above the card.
+func TestCardFix1StoppedReplyInPlaceWithCard(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 85}, Text: "go", From: &TGUser{ID: 85}}},
 	}}
@@ -320,17 +297,15 @@ func TestCardFix1StoppedReplyFreshLastWithCard(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	// turnmsg863: stopped note replaces the owner message.
-	waitFor(t, "stopped note visible last", func() bool {
-		sent, edits, _ := fake.snapshot()
-		vis := visible863(sent, edits)
-		return len(vis) > 0 && strings.Contains(vis[len(vis)-1].Text, "(stopped)")
+	waitFor(t, "stopped note in place", func() bool {
+		sent := fake.visible()
+		return len(sent) > 0 && strings.Contains(sent[len(sent)-1].Text, "(stopped)")
 	})
 }
 
-// Panic with a card: apology is a fresh last message after the
+// Panic with a card: apology is a in place message after the
 // card's final edit, not an in-place edit of the buried stream.
-func TestCardFix1PanicApologyFreshLastWithCard(t *testing.T) {
+func TestCardFix1PanicApologyInPlaceWithCard(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 86}, Text: "go", From: &TGUser{ID: 86}}},
 	}}
@@ -347,15 +322,12 @@ func TestCardFix1PanicApologyFreshLastWithCard(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	// turnmsg863: panic apology replaces the owner message —
-	// one visible message, apology only.
-	waitFor(t, "panic apology visible", func() bool {
-		sent, edits, _ := fake.snapshot()
-		vis := visible863(sent, edits)
-		return len(vis) > 0 && strings.Contains(vis[len(vis)-1].Text, "kaboom-cardux")
+	waitFor(t, "panic apology in place", func() bool {
+		sent := fake.visible()
+		return len(sent) > 0 && strings.Contains(sent[len(sent)-1].Text, "kaboom-cardux")
 	})
 	sent, edits, _ := fake.snapshot()
-	if vis := visible863(sent, edits); len(vis) != 1 {
-		t.Fatalf("visible = %+v, want exactly one message", vis)
+	if len(sent) != 1 || len(edits) == 0 || edits[len(edits)-1].MessageID != sent[0].MsgID {
+		t.Fatal("panic must replace progress in place")
 	}
 }

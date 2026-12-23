@@ -154,7 +154,9 @@ func (a *Agent) checkTurnCeiling(usage model.Usage, messages []model.Message, fl
 // for ceiling decisions, saturating like finishTurn.
 func (a *Agent) ceilingUsedSoFar(usage model.Usage) int {
 	addUsageSaturating(&usage, a.sideChannelUsageSoFar())
-	return saturatingAdd(usage.TotalTokens, a.subagentUsageSoFar())
+	used := saturatingAdd(usage.TotalTokens, a.subagentUsageSoFar())
+	// Reconciled known charges already live in the accumulators above.
+	return saturatingAdd(used, a.budgetLedger().OutstandingEstimate(a.currentBudgetTask()))
 }
 
 // ceilingHardStop is the pre-step hard budget stop (round 384,

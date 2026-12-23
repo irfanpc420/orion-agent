@@ -59,7 +59,7 @@ import (
 //     text already streamed, the streamed message's final state is
 //     the partial text plus the error note instead.
 //   - When the handler returns stats != nil, the footer from
-//     FormatFooter(stats) is appended to the reply; nil stats means
+//     OwnerFooter(stats) is appended to the reply; nil stats means
 //     no footer. An empty reply sends nothing (unless partial text
 //     already streamed, which is then marked stopped).
 //   - A transient GetUpdates error backs off (1s, doubling to a 5s max)
@@ -642,10 +642,17 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// confirmation discipline and per-chat lock as handleMedia, so
 	// the ack cannot overtake a turn and a crash mid-ack
 	// re-delivers the share instead of confirming and losing it.
-	handleLocation := func(upd Update) {
+	// Join the same dispatch-order queue as text turns: a later turn
+	// must not miss this share, and an earlier queued turn must not
+	// see consent from a future update just because its goroutine lost
+	// the lock race. A location share is still not a model turn.
+	handleLocation := func(upd Update, ticket int64) {
 		defer handlers.Done()
 		defer markDecided(upd.UpdateID)
 		defer func() { <-sem }()
+		queue := g.ticketQueueFor(upd.Message.Chat.ID)
+		queue.wait(ticket)
+		defer queue.release(ticket)
 		lock := chatLock(upd.Message.Chat.ID)
 		lock.Lock()
 		defer lock.Unlock()
@@ -1106,7 +1113,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if turnOwner.finalPlain(text) {
 				return
 			}
-			g.sendFinalReply(ctx, chatID, label, text)
+			if err := g.deliverAnswer(ctx, chatID, 0, text); err != nil {
+				g.logf("telegram poll: %s to chat %d failed: %v", label, chatID, err)
+			}
 		}
 		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) bool {
 			if herr != nil {
@@ -1125,7 +1134,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					}
 					text += fmt.Sprintf("\n\n⚠️ Turn stopped at the per-turn token ceiling (%d used, ceiling %d) before further spend. 'continue' বললে নতুন turn-এ আবার শুরু করব।", ceilErr.Used, ceilErr.Ceiling)
 					if stats != nil {
-						text += "\n\n" + FormatFooter(stats)
+						text += "\n\n" + OwnerFooter(stats)
 					}
 					deliverFinal863(stream, text, "token-ceiling partial findings")
 					return false
@@ -1136,7 +1145,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						text := "⚠️ Provider error — partial findings:\n\n" + summary +
 							"\n\n⚠️ The model provider failed on the final step; the findings above are what the tools already gathered. 'continue' বললে আবার চেষ্টা করব।"
 						if stats != nil {
-							text += "\n\n" + FormatFooter(stats)
+							text += "\n\n" + OwnerFooter(stats)
 						}
 						deliverFinal863(stream, text, "provider-error partial findings")
 						return false
@@ -1148,7 +1157,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 						text := "⏱ Step budget শেষ — partial findings:\n\n" + summary +
 							"\n\n⚠️ Turn stopped at max steps. 'continue' বললে এখান থেকে আবার শুরু করব।"
 						if stats != nil {
-							text += "\n\n" + FormatFooter(stats)
+							text += "\n\n" + OwnerFooter(stats)
 						}
 						deliverFinal863(stream, text, "max-steps partial findings")
 						return false
@@ -1190,7 +1199,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 			reply, report, audioDelivered := g.deliverMedia(ctx, chatID, reply)
 			if stats != nil {
-				reply += "\n\n" + FormatFooter(stats)
+				reply += "\n\n" + OwnerFooter(stats)
 			}
 			if report != "" {
 				reply += "\n\n" + report
@@ -2136,7 +2145,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					// A shared location is consent, not content:
 					// stored per (chat, sender) with expiry and acked, never
 					// a turn (telegram_location.go).
-					go handleLocation(upd)
+					// Take the FIFO ticket after acquiring the slot, exactly
+					// in dispatch order. Unlike a text turn, no busy stamp is
+					// needed; the location handler only stores and acks.
+					ticket := g.ticketQueueFor(upd.Message.Chat.ID).take()
+					go handleLocation(upd, ticket)
 				} else if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
 					go handleVoice(upd, mediaKind)
 				} else if mediaKind == "document" {

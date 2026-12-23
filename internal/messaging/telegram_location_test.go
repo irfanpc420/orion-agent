@@ -120,6 +120,69 @@ func TestLocationShareStoredAckedAndInjectedNextTurn(t *testing.T) {
 	}
 }
 
+// Hold the first queue ticket until both updates have been dispatched.
+// This proves a future share cannot overtake an earlier queued text turn,
+// independent of goroutine scheduling. The complementary test above checks
+// that a later text turn sees a preceding share.
+func TestLocationShareDoesNotOvertakeEarlierTurn(t *testing.T) {
+	store := origin.NewStore(nil)
+	textUpd := Update{UpdateID: 1, Message: &TGMessage{
+		MessageID: 1, Chat: TGChat{ID: 77}, From: &TGUser{ID: 77},
+		Text: "hello",
+	}}
+	fake := &streamFake{updates: []Update{textUpd, mediaUpdate(2, 77, 77, "location")}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithAllowAll(time.Hour), WithOriginStore(store))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	queue := g.ticketQueueFor(77)
+	barrier := queue.take()
+	released := false
+	origins := make(chan bool, 1)
+	cancel, errCh := runPollStream(t, g, func(ctx context.Context, _ int64, _ string, _ []model.ImageContent, _ func(core.ProgressEvent)) (string, *core.TurnStats, error) {
+		_, ok := origin.FromContext(ctx)
+		select {
+		case origins <- ok:
+		default:
+			t.Error("unexpected extra turn")
+		}
+		return "ok", nil, nil
+	})
+	defer stopPollStream(t, cancel, errCh)
+	defer func() {
+		if !released {
+			queue.release(barrier)
+		}
+	}()
+
+	waitFor(t, "text and location dispatch tickets", func() bool {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+		return queue.next >= barrier+3
+	})
+	key := origin.Key("telegram", "77:77")
+	if _, ok := store.Get(key); ok {
+		t.Fatal("a later share stored before either queued update ran")
+	}
+	queue.release(barrier)
+	released = true
+	select {
+	case ok := <-origins:
+		if ok {
+			t.Error("earlier text turn received consent from a later location share")
+		}
+	case <-time.After(scaledTimeout(5 * time.Second)):
+		t.Fatal("earlier text turn did not run")
+	}
+	waitFor(t, "later share stored", func() bool {
+		_, ok := store.Get(key)
+		return ok
+	})
+}
+
 func TestVenueShareStoredWithLabel(t *testing.T) {
 	store := origin.NewStore(nil)
 	fake := &streamFake{updates: []Update{mediaUpdate(1, 77, 77, "venue")}}

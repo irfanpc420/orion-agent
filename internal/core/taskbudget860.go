@@ -230,7 +230,7 @@ func (l *TaskBudgetLedger) Snapshot(taskID string) TaskBudgetSnapshot {
 	return snap
 }
 
-// OutstandingEstimate is the reserved-but-unreconciled estimate
+// OutstandingEstimate is the in-flight or missing-usage estimate
 // total for a task: spend already committed but not yet in any
 // accumulator, for limit checks.
 func (l *TaskBudgetLedger) OutstandingEstimate(taskID string) int {
@@ -245,7 +245,7 @@ func (l *TaskBudgetLedger) OutstandingEstimate(taskID string) int {
 	}
 	total := 0
 	for _, st := range t.legs {
-		if !st.reconciled {
+		if !st.reconciled || st.unknown {
 			total = saturatingAdd(total, st.estimate)
 		}
 	}
@@ -306,12 +306,6 @@ func (a *Agent) nextBudgetLegID860(prefix string) string {
 	n := a.budgetLegSeq860
 	a.budgetMu860.Unlock()
 	return fmt.Sprintf("%s-%d", prefix, n)
-}
-
-// recordMainUsage860 books one main-loop step's usage.
-func (a *Agent) recordMainUsage860(step int, u model.Usage) {
-	a.budgetLedger().Record(a.currentBudgetTask(), BudgetLegMain,
-		fmt.Sprintf("main-step-%d", step), u)
 }
 
 // recordToolUsage860 books tool-incurred spend (aux vision):

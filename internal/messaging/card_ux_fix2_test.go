@@ -26,7 +26,7 @@ import (
 // leftover run); the main final then sent fresh AFTER the
 // leftover's message and the leftover final edited in place
 // ABOVE it: send order right, visual order wrong. With leftovers
-// present every final must land fresh, in order.
+// present the first message must end as the main final, followed by the leftover.
 func TestCardFix2NoCardStreamedLeftoverVisualOrder(t *testing.T) {
 	fake := &streamFake{updates: []Update{
 		{UpdateID: 1, Message: &TGMessage{MessageID: 1, Chat: TGChat{ID: 91}, Text: "main", From: &TGUser{ID: 91}}},
@@ -61,18 +61,14 @@ func TestCardFix2NoCardStreamedLeftoverVisualOrder(t *testing.T) {
 		sent, _, _ := fake.snapshot()
 		return len(sent) > 0 && sent[len(sent)-1].Text == "LEFTOVER FINAL"
 	})
-	sent, edits, _ := fake.snapshot()
+	sent := fake.visible()
+	if len(sent) != 2 || sent[0].Text != "MAIN FINAL" || sent[1].Text != "LEFTOVER FINAL" {
+		t.Fatalf("expected exactly two final messages in order, got %+v", sent)
+	}
 	for _, m := range sent {
 		if m.ParseMode == "HTML" {
-			t.Fatalf("card created in a no-tool turn: %+v", sent)
+			t.Fatal("unexpected progress card")
 		}
-	}
-	// turnmsg863: the leftover's streamed message is the owner;
-	// MAIN FINAL replaces it in place (position 0) and LEFTOVER
-	// FINAL lands fresh after — visual order main, leftover.
-	vis := visible863(sent, edits)
-	if len(vis) != 2 || vis[0].Text != "MAIN FINAL" || vis[1].Text != "LEFTOVER FINAL" {
-		t.Fatalf("visual order wrong: %+v, want [MAIN FINAL LEFTOVER FINAL]", vis)
 	}
 }
 
@@ -130,10 +126,9 @@ func TestCardFix2PanicInLeftoverKeepsReplies(t *testing.T) {
 		return false
 	})
 	time.Sleep(150 * time.Millisecond) // let any trailing sends land
-	sent, edits, _ := fake.snapshot()
-	vis := visible863(sent, edits)
+	sent := fake.visible()
 	idx := map[string]int{"MAIN FINAL": -1, "LEFTOVER1 FINAL": -1, "kaboom-leftover": -1}
-	for i, m := range vis {
+	for i, m := range sent {
 		for k := range idx {
 			if strings.Contains(m.Text, k) {
 				idx[k] = i
@@ -141,10 +136,10 @@ func TestCardFix2PanicInLeftoverKeepsReplies(t *testing.T) {
 		}
 	}
 	if idx["MAIN FINAL"] < 0 || idx["LEFTOVER1 FINAL"] < 0 {
-		t.Fatalf("panic in leftover lost replies: indices %v, visible %+v", idx, vis)
+		t.Fatalf("panic in leftover lost replies: indices %v, sent %+v", idx, sent)
 	}
 	if !(idx["MAIN FINAL"] < idx["LEFTOVER1 FINAL"] && idx["LEFTOVER1 FINAL"] < idx["kaboom-leftover"]) {
-		t.Fatalf("delivery order wrong: indices %v, visible %+v", idx, vis)
+		t.Fatalf("delivery order wrong: indices %v, sent %+v", idx, sent)
 	}
 }
 

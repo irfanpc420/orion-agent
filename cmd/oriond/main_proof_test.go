@@ -58,29 +58,6 @@ type rc8ProofFake struct {
 	nextID   int64
 }
 
-// replyVisible863 reports whether a reply with prefix is visible
-// in chatID as a fresh send OR as an edit into the turn's owner
-// message (turnmsg863: first final replaces progress in place).
-// Approval-card edits carry reply_markup / non-reply text and
-// never match a reply prefix.
-func replyVisible863(sent []rc8Sent, edits []string, chatID int64, prefix string) bool {
-	for _, s := range sent {
-		if s.ChatID == chatID && s.Keyboard == "" && strings.HasPrefix(s.Text, prefix) {
-			return true
-		}
-	}
-	for _, e := range edits {
-		var body struct {
-			ChatID int64  `json:"chat_id"`
-			Text   string `json:"text"`
-		}
-		if json.Unmarshal([]byte(e), &body) == nil && body.ChatID == chatID && strings.HasPrefix(body.Text, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 type rc8Sent struct {
 	ChatID    int64
 	Text      string
@@ -297,7 +274,12 @@ func TestScratchProofGateAndIsolation(t *testing.T) {
 	replyTo := func(chatID int64, prefix string) {
 		t.Helper()
 		waitFor(fmt.Sprintf("reply to chat %d", chatID), func() bool {
-			return replyVisible863(fake.sent, fake.edits, chatID, prefix)
+			for _, s := range visibleReplies(fake.sent, fake.edits) {
+				if s.ChatID == chatID && s.Keyboard == "" && strings.HasPrefix(s.Text, prefix) {
+					return true
+				}
+			}
+			return false
 		})
 	}
 
@@ -404,4 +386,27 @@ func TestScratchProofGateAndIsolation(t *testing.T) {
 	if len(msgs111) == 0 || len(msgs222) == 0 {
 		t.Errorf("empty histories: chat111=%d msgs, chat222=%d msgs", len(msgs111), len(msgs222))
 	}
+}
+
+// visibleReplies reconstructs the Bot API view without destroying the
+// wire history needed for approval assertions. Only known chat/message
+// pairs can be edited, so a stray edit never satisfies another chat.
+func visibleReplies(sent []rc8Sent, edits []string) []rc8Sent {
+	out := append([]rc8Sent(nil), sent...)
+	for _, body := range edits {
+		var edit struct {
+			ChatID    int64  `json:"chat_id"`
+			MessageID int64  `json:"message_id"`
+			Text      string `json:"text"`
+		}
+		if json.Unmarshal([]byte(body), &edit) != nil {
+			continue
+		}
+		for i, m := range out {
+			if m.ChatID == edit.ChatID && m.MessageID == edit.MessageID {
+				out[i].Text = edit.Text
+			}
+		}
+	}
+	return out
 }

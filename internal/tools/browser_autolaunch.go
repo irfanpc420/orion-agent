@@ -130,6 +130,9 @@ func waitBiDiPort(ctx context.Context, port int) error {
 // chain instead (navigate only) and there is no connection.
 func (t *browserTool) connectSession(ctx context.Context, a browserargs.Args, port int, intercept bool) (browserSessionConn, string, error) {
 	conn, err := connectBiDi(ctx, ctx, port, t.sessionGuard(), intercept, approvedOrigin875(a))
+	if errors.Is(err, errAmbiguousTab) {
+		return nil, "", t.sessionError("denied", "%v", err)
+	}
 	if err == nil {
 		return conn, "", nil
 	}
@@ -165,6 +168,9 @@ func (t *browserTool) connectSession(ctx context.Context, a browserargs.Args, po
 			"auto-launch started Firefox (--remote-debugging-port %d, same profile) but its BiDi port never opened: %v; check the Firefox window for a profile/startup prompt, then retry", port, werr)
 	}
 	conn, err = connectBiDi(ctx, ctx, port, t.sessionGuard(), intercept, approvedOrigin875(a))
+	if errors.Is(err, errAmbiguousTab) {
+		return nil, "", t.sessionError("denied", "%v", err)
+	}
 	if err != nil {
 		return nil, "", t.sessionError("execution",
 			"auto-launch started Firefox and BiDi port %d opened, but connecting still failed (%v); not retrying again — snapshot again to see the current state", port, err)

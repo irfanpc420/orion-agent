@@ -150,6 +150,7 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				ProviderUsage:      ev.ProviderUsage,
 				ServingUsage:       ev.ServingUsage,
 				ServingModels:      ev.ServingModels,
+				UsageUnknown:       ev.UsageUnknown,
 				UsageSource:        ev.UsageSource,
 				EstimatedTokens:    ev.EstimatedTokens,
 				UsageDelta:         ev.UsageDelta,

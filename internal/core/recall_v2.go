@@ -434,7 +434,10 @@ func (a *Agent) recallTypedFor(ctx context.Context, input string, recent []model
 	manifest = eligible
 	var names []string
 	var selErr error
-	if len(manifest) > 0 && strings.TrimSpace(input) != "" {
+	if a.cfg != nil && a.cfg.ProviderRouting {
+		// Preserve local retrieval and feedback without a second model request.
+		names = fallbackSelectMemories(manifest, input, recentTools, surfaced)
+	} else if len(manifest) > 0 && strings.TrimSpace(input) != "" {
 		selector := a.memorySelectorFor()
 		// Surfaced exclusion is already enforced by the pruning
 		// above, so the selector gets an empty surfaced list

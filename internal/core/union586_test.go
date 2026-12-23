@@ -55,7 +55,7 @@ func TestUnion586AgentWiringPin(t *testing.T) {
 	for _, want := range []string{
 		"turnState.armMediaChain583(input)",
 		"mediaControlSteer581 := !mediaSteer580 && a.preRevealMediaControl581(input)",
-		"} else if browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 {",
+		"if browserSteer561 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 {",
 		"dlOpenSteer865 := a.preRevealDlOpen865(input)",
 		"if dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {",
 		"if appLaunchSteer582 && !dlOpenSteer865 && !mediaSteer580 && !mediaControlSteer581 && !winStateSteer587 && !browserSteer561 {",

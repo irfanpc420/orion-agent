@@ -153,6 +153,7 @@ type ProgressEvent struct {
 	// (subagent tokens excluded; 0 when no estimate was kept).
 	// Budgets charge the provider numbers; the delta is how far
 	// the heuristic would have been off.
+	UsageUnknown    bool // At least one request lacks a settled usage receipt.
 	UsageSource     string
 	EstimatedTokens int
 	UsageDelta      int
@@ -314,13 +315,13 @@ type TurnStats struct {
 	// reconciliation copied from TurnFinished (see
 	// ProgressEvent). The footer marks estimated counts, the
 	// turn log prints all three.
+	UsageUnknown    bool // At least one request lacks a settled usage receipt.
 	UsageSource     string
 	EstimatedTokens int
 	UsageDelta      int
 	// TrustState / SandboxOn / RedactionOn carry the trust state
 	// (M-G5) for the turn log's sandbox=/redaction= tags: the
-	// reply footer shows tokens + cache hit, plus the routed
-	// model on custom aggregator turns, so the safety
+	// reply footer shows tokens + cache hit only, so the safety
 	// core's state is auditable in the log instead. Stamped by
 	// internal/app from the effective config after the turn
 	// (config footer_trust_state, nil = on). Redaction has no

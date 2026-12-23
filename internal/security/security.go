@@ -168,6 +168,8 @@ type checkCtx struct {
 	// evalDepth bounds recursive checking of eval'd code
 	// (a self-referential eval variable must not loop).
 	evalDepth int
+	// After eval with a substituted command, positional bases may derive from generated assignments.
+	evaluated bool
 	// substDepth bounds command/process substitution nesting
 	// in recursive checking (round 11 P2, perf): past
 	// maxSubstDepth the command is refused fail-closed.
@@ -210,6 +212,7 @@ func (c *checkCtx) clone() *checkCtx {
 		cwdOverflow: c.cwdOverflow,
 		links:       map[string][]string{},
 		evalDepth:   c.evalDepth,
+		evaluated:   c.evaluated,
 		substDepth:  c.substDepth,
 		funcs:       copyFuncs(c.funcs),
 		funcStack:   map[string]bool{},
@@ -4558,6 +4561,22 @@ func expandReadPaths(s string, vars map[string][]string, cwd, pwd, oldpwd string
 	return paths, unknown, failClosed
 }
 
+// A positional parameter can be rebound by a shell function, eval or
+// field splitting. The static assignment history is insufficient to prove
+// a positional home directory safe. For protected subtrees require an
+// explicit base path instead. Ordinary positional arguments are unaffected.
+func positionalSensitivePath(p string) bool {
+	base, rel, ok := strings.Cut(p, "/")
+	if !ok || !strings.HasPrefix(base, "$") {
+		return false
+	}
+	key := strings.TrimPrefix(base, "$")
+	if strings.HasPrefix(key, "{") && strings.HasSuffix(key, "}") {
+		key = key[1 : len(key)-1]
+	}
+	return key != "" && isAllDigits(key) && matchSensitiveRel(rel)
+}
+
 // isSensitivePath reports whether p, after ~/ $HOME / variable /
 // brace / glob expansion and symlink resolution, names a tier-1
 // entry under the current user's home (sensitiveEntries) or
@@ -4589,7 +4608,7 @@ func isSensitivePath(p string, vars map[string][]string, ctx *checkCtx) bool {
 		}
 	}
 	for _, v := range variants {
-		if homePrefixedSensitive(v) {
+		if homePrefixedSensitive(v) || ((ctx.evaluated || ctx.evalDepth > 0 || ctx.funcDepth > 0) && positionalSensitivePath(v)) {
 			return true
 		}
 		seen := map[string]bool{}
@@ -5345,9 +5364,11 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 		// code of every reading, as the segment check does
 		// for a plain eval segment.
 		for _, reading := range capture.lastCmdReadings {
-			if len(reading) > 0 && filepath.Base(reading[0]) == "eval" &&
-				blockedSegment(reading, vars, segCtx) {
-				return true
+			if len(reading) > 0 && filepath.Base(reading[0]) == "eval" {
+				ctx.evaluated = true
+				if blockedSegment(reading, vars, segCtx) {
+					return true
+				}
 			}
 		}
 		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || (!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || (!segCtx.accessMode.Full() && readsProcSensitivePath(seg.toks, vars, segCtx)) {

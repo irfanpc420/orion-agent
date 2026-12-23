@@ -201,12 +201,27 @@ func TestToolBudgetStepAggregateCapsParallelResults(t *testing.T) {
 // growing the prompt at the 192 KiB turn budget.
 func TestToolBudgetTurnAggregateBoundsPromptGrowth(t *testing.T) {
 	tool := &bigResultTool{}
-	prov := &fakeProvider{chatFn: func(call int, _ model.ChatRequest) (*model.ChatResponse, error) {
+	script := func(call int, _ model.ChatRequest) (*model.ChatResponse, error) {
 		if call <= 6 {
 			return toolCallResponse(fmt.Sprintf("c%d", call), "calculator",
 				fmt.Sprintf(`{"n":61440,"m":%q}`, string(rune('a'+call)))), nil
 		}
 		return textResponse("done"), nil
+	}
+	// Missing usage accumulates conservative estimates. This same
+	// sequence must stop before a seventh call when there are no receipts.
+	unmetered := &fakeProvider{chatFn: script}
+	unknown, _, _ := budgetTestAgent(t, unmetered, &bigResultTool{})
+	_, err := unknown.Run(context.Background(), "keep reading")
+	var stop *TurnCeilingError
+	if !errors.As(err, &stop) || unmetered.chatCalls >= 7 || stop.Used <= 0 {
+		t.Fatalf("missing usage should stop the loop before call 7, calls=%d err=%v", unmetered.chatCalls, err)
+	}
+	// Fixed receipts isolate the independent aggregate byte cap.
+	prov := &fakeProvider{chatFn: func(n int, r model.ChatRequest) (*model.ChatResponse, error) {
+		resp, err := script(n, r)
+		resp.Usage = model.Usage{TotalTokens: 1000, Source: model.UsageSourceProvider}
+		return resp, err
 	}}
 	a, mem, _ := budgetTestAgent(t, prov, tool)
 	if _, err := a.Run(context.Background(), "keep reading"); err != nil {
