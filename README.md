@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="docs/quick-start.md"><b>🚀 Quick start</b></a> ·
+  <a href="addons/orion-live/README.md">Orion Live</a> ·
   <a href="docs/configuration.md">⚙️ Configuration</a> ·
   <a href="docs/channels.md">💬 Channels</a> ·
   <a href="docs/security.md">🛡️ Security</a> ·
@@ -71,6 +72,18 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 </td>
 </tr>
 </table>
+
+## Orion Live for Linux
+
+Watch Orion browse in a temporary Chromium session, take over to complete a private step, then return control. The optional [Orion Live add-on](addons/orion-live/README.md) connects through Orion’s sandboxed MCP adapter. The existing Firefox tools and default configuration stay unchanged.
+
+Try a local form before connecting Orion. From the repository root run
+
+```sh
+bash addons/orion-live/start.sh --demo
+```
+
+The first run downloads the Python dependencies and Chromium. Open the private link on the same computer and choose **Play demo**. Use a single trusted operator for this shared session. See [installation](addons/orion-live/README.md#connect-orion), [agent instructions](addons/orion-live/ORION_PROMPT.md) and [browser checks](addons/orion-live/TESTING.md).
 
 ## 🏗️ Architecture
 
