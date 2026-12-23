@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -26,21 +27,23 @@ import (
 )
 
 func TestRC13ApprovalExpiryLogsToInstallTimeStderr(t *testing.T) {
-	oldStderr := os.Stderr
-	defer func() { os.Stderr = oldStderr }()
-
-	rA, wA, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe A: %v", err)
+	// The regression needs a real change to the process-wide stderr.
+	// Isolate that change from background loggers in the other gateway
+	// tests. The child runs this same test binary (including -race).
+	const child = "ORION_TEST_APPROVAL_STDERR_CHILD"
+	if os.Getenv(child) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRC13ApprovalExpiryLogsToInstallTimeStderr$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated stderr regression: %v\n%s", err, output)
+		}
+		return
 	}
-	rB, wB, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe B: %v", err)
-	}
 
-	// Install the hook while stderr is pipe A: the fix captures
-	// it here; the unfixed code reads the global at fire time.
-	os.Stderr = wA
 	fake := newQueueFake()
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
@@ -48,6 +51,25 @@ func TestRC13ApprovalExpiryLogsToInstallTimeStderr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldStderr := os.Stderr
+	defer func() { os.Stderr = oldStderr }()
+
+	rA, wA, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe A: %v", err)
+	}
+	defer rA.Close()
+	defer wA.Close()
+	rB, wB, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe B: %v", err)
+	}
+	defer rB.Close()
+	defer wB.Close()
+
+	// Install the hook while stderr is pipe A: the fix captures
+	// it here; the unfixed code reads the global at fire time.
+	os.Stderr = wA
 	cards := NewApprovalCards()
 	gate := permissions.NewGate(permissions.NewRuleStore(""), ApprovalPrompter(gw, cards, "test"))
 	gate.SetTimeout(150 * time.Millisecond)
