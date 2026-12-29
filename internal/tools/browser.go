@@ -262,7 +262,7 @@ func (t *browserTool) Name() string { return "browser" }
 func (t *browserTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *browserTool) Description() string {
-	return "Browser, DOM-first. extract: public page, headless Chrome/Chromium (no login state) -> title/text/links. Session: operator Firefox bound tab (browser.session.enabled; full auto-launches 9222, default never; no port -> real browser window). snapshot: Origin + text + elements w/ selectors. click/type/scroll/chain/enter_code/accept_dialog/verify REQUIRE expect_origin; refused if tab moved. chain steps=[{click_text}|{click_selector}|{navigate_url}|{assert_text last}] 2-6 legs, one origin, origin re-checked/leg, one final snapshot (assert_text end: VERIFY verdict, PASS no snapshot): account nav+verify in one call. type fills one editable, never submits. scroll into view + snapshot. cookies/storage never returned; credential/password/OTP/payment refused by type; enter_code owner code typed once, hidden; loopback/private failed in-browser default (full: router/localhost OK). Session actions approval-gated; always-allow never covers it. ONE-CALL ACT (prefer): navigate+selector+value+text = navigate->type->click->snapshot, e.g. url=https://duckduckgo.com/ selector=input[name=q] text=Search; +selector+value types only, +value alone default search box, +text/+selector clicks only. dialogs dismiss; accept_dialog text=exact message arms one confirm, re-click 2m. verify text=expected state -> VERIFY PASS/FAIL; end mutating tasks with it (or chain assert_text last leg). Session navigate public https only; full http/private OK."
+	return "Browser, DOM-first. extract: public page, headless Chrome/Chromium (no login state) -> title/text/links. Session: operator Firefox bound tab (browser.session.enabled; full auto-launches 9222, default never; no port -> real browser window). snapshot: read-only Origin + text + elements w/ selectors. First-video only as proposed: navigate youtube.com/results?search_query=... with selector=ytd-video-renderer a#video-title. click/type/scroll/chain/enter_code/accept_dialog/verify REQUIRE expect_origin; refused if tab moved. chain steps=[{click_text}|{click_selector}|{navigate_url}|{assert_text last}] 2-6 legs, one origin re-checked/leg, final snapshot (assert_text: VERIFY verdict): account nav+verify in one call. type fills one editable, never submits. scroll into view + snapshot. cookies/storage never returned; credential/password/OTP/payment refused by type; enter_code owner code typed once, hidden; loopback/private failed in-browser default (full: router/localhost OK). Session actions approval-gated; always-allow never covers it. ONE-CALL ACT (prefer): navigate+selector+value+text = navigate->type->click->snapshot, e.g. url=https://duckduckgo.com/ selector=input[name=q] text=Search; +selector+value types only, +value alone default search box, +text/+selector clicks only. dialogs dismiss; accept_dialog text=exact message arms one confirm. verify text=expected state -> VERIFY PASS/FAIL; end mutating tasks with it. Session navigate public https only; full http/private OK."
 }
 
 func (t *browserTool) Definition() model.ToolDefinition {
@@ -357,13 +357,19 @@ func (t *browserTool) executeExtractPage302(ctx context.Context, a browserargs.A
 	// One shared user-data-dir serializes extracts — Chrome's
 	// singleton lock would hand a concurrent launch off and its
 	// DevTools port would never open.
-	browserExtractMu565.Lock()
-	defer browserExtractMu565.Unlock()
+	release, err := lockBrowserExtract565(runCtx)
+	if err != nil {
+		return "", nil, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("wait for browser profile: %w", err)}
+	}
+	defer release()
 	profileDir, err := persistentBrowserProfileDir565()
 	if err != nil {
 		return "", nil, &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
 
+	if err := runCtx.Err(); err != nil {
+		return "", nil, &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
+	}
 	proc, err := t.start(runCtx, binary, profileDir, t.deps.NoSandbox)
 	if err != nil {
 		// r565: name the actual channel honestly — a chromium
@@ -385,6 +391,12 @@ func (t *browserTool) executeExtractPage302(ctx context.Context, a browserargs.A
 // binary. Missing binary is a clear operator-facing error, never
 // a silent fallback to something else.
 func resolveBrowserBinary(configured string) (string, error) {
+	// browserpath1230: resolve against the scrubbed +
+	// ~/.local/bin-augmented PATH (path1216 shape), not the
+	// daemon PATH — a user-installed browser/wrapper only in
+	// ~/.local/bin was "not found" under a daemon PATH without
+	// it, although shell_exec finds the same bare name.
+	env := shellEnv1216(scrubEnv())
 	configured = strings.TrimSpace(configured)
 	if configured != "" {
 		path := configured
@@ -395,14 +407,14 @@ func resolveBrowserBinary(configured string) (string, error) {
 			}
 			path = filepath.Join(home, path[2:])
 		}
-		resolved, err := exec.LookPath(path)
+		resolved, err := lookPathInEnv1227(path, env)
 		if err != nil {
 			return "", fmt.Errorf("browser binary %q not found: install a Chromium-family browser or set browser.binary to an installed one", configured)
 		}
 		return resolved, nil
 	}
 	for _, name := range browserBinaryCandidates {
-		if resolved, err := exec.LookPath(name); err == nil {
+		if resolved, err := lookPathInEnv1227(name, env); err == nil {
 			return resolved, nil
 		}
 	}
@@ -441,6 +453,9 @@ func launchBrowser(ctx context.Context, binary, profileDir string, noSandbox boo
 	cmd.Stderr = stderr
 	cmd.Stdout = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("launch browser %q: %w", binary, err)
 	}
@@ -582,7 +597,10 @@ func browserChildEnv() []string {
 		}
 		out = append(out, kv)
 	}
-	return out
+	// browserpath1230: ~/.local/bin on the child PATH too, so
+	// browser helper binaries resolve as they do for shell_exec.
+	// Applied after the scrub + tightenings above.
+	return shellEnv1216(out)
 }
 
 // valueIsHighEntropyToken reports whether value is a single

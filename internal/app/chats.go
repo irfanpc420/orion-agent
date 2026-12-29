@@ -42,6 +42,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +52,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/irfan/orion/internal/config"
@@ -225,6 +226,28 @@ func (a *App) chatSessionFor(chatID int64) (*chatSession, error) {
 		cs.store = &chatStore{shared: a.Memory, chat: memory.NewEphemeralStore()}
 	} else {
 		dir := filepath.Join(dataDir, "chats", strconv.FormatInt(chatID, 10))
+		// chatsdir1333: chats/ is an app-constructed component and
+		// part of the containment boundary (inboxsave1270
+		// guardParent, turnjobload1319). Every per-chat consumer
+		// below guards only the chat-dir final component, so a
+		// planted <dataDir>/chats symlink passed them all and
+		// per-chat memory/session-log/provider/swept state — and
+		// via cs.dir the transcript and handoff — read and wrote
+		// outside the data dir. Refuse a symlinked/non-directory
+		// chats/ before any per-chat open; absent stays first-run
+		// (existing legs create it), a symlinked ancestor above
+		// dataDir stays allowed. Behaviour change: a legitimately
+		// symlinked <dataDir>/chats now refuses per-chat sessions;
+		// point dataDir at the real dir. Residual: a chats/ swapped
+		// after this check, and later cs.dir consumers' final-dir
+		// checks, are not root-bound here.
+		if info, err := os.Lstat(filepath.Join(dataDir, "chats")); err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("app: chat %d: chats dir %q is not a directory (symlink refused)", chatID, filepath.Join(dataDir, "chats"))
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("app: chat %d: stat chats dir: %w", chatID, err)
+		}
 		cs.dir = dir
 		// F-09: the swept set survives a restart (persisted per chat,
 		// insertion-ordered), so reloaded subagent tasks are not charged
@@ -684,11 +707,25 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 			ctx = core.WithMistakeSource(ctx, "session:"+sessionID)
 		}
 	}
+	// F28: reserve the projected tokens atomically against the
+	// latest shared state (another instance may be spending the
+	// same chat's budget concurrently); the hold is released
+	// when this turn returns — after recordTurnUsage on the
+	// result path, bare on cancel/early error — so pending
+	// usage always reconciles.
+	budgetReservationID := ""
 	if a.Budget != nil {
-		if err := a.Budget.Check(chatID, a.projectedTurnTokens(chatID, input)); err != nil {
+		res, err := a.Budget.Reserve(chatID, a.projectedTurnTokens(chatID, input))
+		if err != nil {
 			a.logTurnRefused(chatID, err)
 			return "", nil, err
 		}
+		budgetReservationID = res.ID
+		defer func() {
+			if err := a.Budget.ReleaseReservation(budgetReservationID); err != nil && a.Logger != nil {
+				a.Logger.Printf("app: chat %d: release budget reservation: %v", chatID, err)
+			}
+		}()
 		// Mid-turn abort (F-A5-6): installed for this turn only
 		// and cleared afterwards. The agent is per-chat and its
 		// runs are serialised, so no other turn can observe the
@@ -708,7 +745,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 		// count with the turn-end sweep that charges them.
 		agent.SetTurnUsageLimitCheck(func(u model.Usage) error {
 			u.TotalTokens += a.pendingSubagentTokens(chatID)
-			return a.Budget.Check(chatID, u.TotalTokens)
+			return a.Budget.CheckExcluding(chatID, u.TotalTokens, budgetReservationID)
 		})
 		// Clear through the variable, not the value: an override
 		// turn replaces agent below, and the hook must come off
@@ -733,7 +770,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 		if a.Budget != nil {
 			agent.SetTurnUsageLimitCheck(func(u model.Usage) error {
 				u.TotalTokens += a.pendingSubagentTokens(chatID)
-				return a.Budget.Check(chatID, u.TotalTokens)
+				return a.Budget.CheckExcluding(chatID, u.TotalTokens, budgetReservationID)
 			})
 		}
 	}
@@ -1622,7 +1659,7 @@ func (a *App) ClearProviderOverrideForChat(chatID int64) error {
 	a.chatsMu.Lock()
 	defer a.chatsMu.Unlock()
 	if cs.dir != "" {
-		if err := os.Remove(filepath.Join(cs.dir, chatProviderOverrideFile)); err != nil && !os.IsNotExist(err) {
+		if err := removeChatProviderOverride(cs.dir); err != nil {
 			return fmt.Errorf("app: clear provider override for chat %d: %w", chatID, err)
 		}
 	}
@@ -1950,9 +1987,18 @@ func (a *App) compressForChatWith(ctx context.Context, chatID int64, keepRecent 
 	// budget.ErrBudgetExceeded. A nil Budget means unbudgeted,
 	// exactly as for turns.
 	if a.Budget != nil {
-		if err := a.Budget.Check(chatID, projectedCompressTokens(cs.store, keepRecent, sessionMemory)); err != nil {
+		// F28: hold the projection while the provider call runs;
+		// the sink records actual spend, the deferred release
+		// reconciles the hold on result and cancel alike.
+		res, err := a.Budget.Reserve(chatID, projectedCompressTokens(cs.store, keepRecent, sessionMemory))
+		if err != nil {
 			return 0, 0, 0, err
 		}
+		defer func() {
+			if err := a.Budget.ReleaseReservation(res.ID); err != nil && a.Logger != nil {
+				a.Logger.Printf("app: chat %d: release budget reservation: %v", chatID, err)
+			}
+		}()
 	}
 	// Metering (F-A6-1): /compress runs outside any turn, so its
 	// summarisation tokens never pass through TurnFinished — the
@@ -2286,6 +2332,56 @@ type chatProviderOverride struct {
 	FreePoolOff bool   `json:"free_pool_off,omitempty"`
 }
 
+// checkChatProviderDir refuses a symlinked/non-directory chat
+// dir (provsave1287): MkdirAll+CreateTemp+Rename, the bounded
+// state read and the clear Remove all followed a planted or
+// post-open-swapped symlink, landing/reading/deleting
+// provider.json in the resolved target outside the intended
+// dir (same class as sidesave1268..subsave1286). An absent
+// dir is not an error unless mustExist. A symlinked ancestor
+// above the chat dir, including dataDir itself, is still
+// allowed. Behaviour change: a legitimately symlinked chat
+// dir now refuses override persist/load/clear instead of
+// writing through the link; point dataDir at the real dir.
+func checkChatProviderDir(dir string, mustExist bool) error {
+	// Clean strips a trailing slash that would make Lstat
+	// follow the final symlink instead of reporting it.
+	info, err := os.Lstat(filepath.Clean(dir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !mustExist {
+			return nil
+		}
+		return fmt.Errorf("app: stat chat dir %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("app: chat dir %q is not a directory (symlink refused)", dir)
+	}
+	return nil
+}
+
+// removeChatProviderOverride removes the override file inside
+// a contained chat dir (provsave1287). Absent dir/file stays
+// the existing no-op; a symlinked/non-directory dir is an
+// error so the caller keeps the override rather than
+// deleting a file outside the intended dir.
+func removeChatProviderOverride(dir string) error {
+	if err := checkChatProviderDir(dir, false); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(chatProviderOverrideFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // readChatProviderOverride reads the override for a chat directory.
 // A missing file means "no override" (nil error, empty names); a
 // corrupt file is an error the caller logs — but chatSessionFor
@@ -2293,6 +2389,13 @@ type chatProviderOverride struct {
 // override file can never stop a chat from working (it just follows
 // the default until the operator re-switches).
 func readChatProviderOverride(dir string) (provider, modelName string, freePoolOff bool, err error) {
+	// provsave1287: refuse a symlinked/non-directory chat dir
+	// before the bounded read follows it outside the data dir.
+	// Absent dir stays "no override"; refusal is an error the
+	// caller treats as no override (fail-open to the default).
+	if err := checkChatProviderDir(dir, false); err != nil {
+		return "", "", false, err
+	}
 	data, err := readAppStateFileBounded(filepath.Join(dir, chatProviderOverrideFile), maxChatProviderOverrideBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -2311,20 +2414,54 @@ func readChatProviderOverride(dir string) (provider, modelName string, freePoolO
 // atomically (temp file 0600 + rename + dir fsync). A model of ""
 // omits the field (v1 shape); a non-empty model writes it.
 func writeChatProviderOverride(dir, name, modelName string, freePoolOff bool) error {
+	// provsave1287: refuse a planted symlinked/non-directory
+	// chat dir BEFORE MkdirAll (which silently accepts a
+	// symlink to a directory), then re-check after creation.
+	// Absent dir is created as before; a symlinked ancestor
+	// above the chat dir still works.
+	if err := checkChatProviderDir(dir, false); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("app: create chat dir %q: %w", dir, err)
+	}
+	if err := checkChatProviderDir(dir, true); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(chatProviderOverride{Provider: name, Model: modelName, FreePoolOff: freePoolOff}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("app: encode provider override: %w", err)
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".provider-*.tmp")
+	// provsave1287: write through os.OpenRoot so a dir swapped
+	// for a symlink after the Lstat checks cannot make the
+	// temp+rename land outside the intended dir. Rename
+	// replaces a symlinked target file itself, never follows it.
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return fmt.Errorf("app: create temp provider file: %w", err)
+		return fmt.Errorf("app: open chat dir %q: %w", dir, err)
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer root.Close()
+	var tmp *os.File
+	var tmpName string
+	for i := 0; i < 8; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return fmt.Errorf("app: create temp provider file: %w", err)
+		}
+		tmpName = ".provider-" + hex.EncodeToString(suffix[:]) + ".tmp"
+		tmp, err = root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("app: create temp provider file: %w", err)
+		}
+	}
+	if tmp == nil {
+		return fmt.Errorf("app: create temp provider file: %w", os.ErrExist)
+	}
+	defer root.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return fmt.Errorf("app: chmod temp provider file: %w", err)
@@ -2340,16 +2477,15 @@ func writeChatProviderOverride(dir, name, modelName string, freePoolOff bool) er
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("app: close temp provider file: %w", err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, chatProviderOverrideFile)); err != nil {
+	if err := root.Rename(tmpName, chatProviderOverrideFile); err != nil {
 		return fmt.Errorf("app: rename temp provider file: %w", err)
 	}
-	// statecap26: O_NONBLOCK+IsDir — plain os.Open blocks forever
-	// on a FIFO at the dir path (planted or swap-raced); best-effort
-	// leg unchanged (skip sync, as on open error).
-	if d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
-		if info, serr := d.Stat(); serr == nil && info.IsDir() {
-			_ = d.Sync()
-		}
+	// Dir fsync through the anchored root (provsave1287; the
+	// statecap26 FIFO-at-dir-path leg is subsumed: a non-dir
+	// dir is refused by checkChatProviderDir above).
+	// Best-effort, as before.
+	if d, err := root.Open("."); err == nil {
+		_ = d.Sync()
 		_ = d.Close()
 	}
 	return nil

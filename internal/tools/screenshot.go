@@ -358,7 +358,7 @@ func newScreenshotToolWithBudgetMode(budget *CaptureBudget, owner bool, mode acc
 		mode:           mode,
 		probeTimeout:   screenshotProbeTimeout,
 		captureTimeout: screenshotCaptureTimeout,
-		lookPath:       exec.LookPath,
+		lookPath:       helperLookPath1234,
 		getenv:         os.Getenv,
 		homeDir:        os.UserHomeDir,
 		now:            time.Now,
@@ -396,14 +396,25 @@ func newScreenshotToolWithBudgetMode(budget *CaptureBudget, owner bool, mode acc
 // probe) has a legitimate surviving descendant, so the group is
 // killed unconditionally after Run, before any return.
 func defaultExecCmd(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	// groundpath1234: resolve against the helper env's PATH
+	// (~/.local/bin guaranteed), not the daemon PATH — a
+	// user-installed backend/python3 was "not found" although
+	// shell_exec finds the same bare name. Slash names keep
+	// exec.LookPath semantics via lookPathInEnv1227.
+	env := helperEnv1234()
+	path, err := lookPathInEnv1227(name, env)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
 	// Scrubbed env (audit P1-3/P2-5): capture backends need
 	// the desktop session (DISPLAY/WAYLAND_DISPLAY/
 	// XDG_RUNTIME_DIR survive scrubEnv; DBUS_SESSION_BUS_ADDRESS
 	// is kept by name, r254) but never the daemon's credentials.
 	// r549: discovered session vars fill what the daemon env
-	// lacked (sessionenv549.go).
-	cmd.Env = childEnv549(scrubEnvKeeping("DBUS_SESSION_BUS_ADDRESS"))
+	// lacked (sessionenv549.go). env is that plus the
+	// groundpath1234 ~/.local/bin PATH guarantee above.
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -417,7 +428,7 @@ func defaultExecCmd(ctx context.Context, name string, args ...string) (string, e
 	stderr := &cappedWriter{buf: &stderrBuf, limit: screenshotMaxExecOutput}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	// r327: kill the group unconditionally (ESRCH-safe no-op when
 	// empty). Error semantics unchanged: ErrWaitDelay is still
 	// returned for a pipe-holding grandchild, as r326 kept.
@@ -645,21 +656,21 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 // refunds — ground's own defer is the single refund for a
 // grounding. The min-interval lastCall stamp is never rewound.
 func (t *screenshotTool) executeCapture(ctx context.Context, args json.RawMessage, charge bool) (out captureOutcome, err error) {
-	charged := false
+	var refund func()
 	captureAttempted := false
 	defer func() {
-		if !charged || captureAttempted {
+		if refund == nil || captureAttempted {
 			return
 		}
 		var te *ToolError
 		if errors.As(err, &te) && te.Kind == "denied" {
-			t.budget.Refund()
+			refund()
 		}
 	}()
-	return t.executeCaptureInner(ctx, args, charge, &charged, &captureAttempted)
+	return t.executeCaptureInner(ctx, args, charge, &refund, &captureAttempted)
 }
 
-func (t *screenshotTool) executeCaptureInner(ctx context.Context, args json.RawMessage, charge bool, charged, captureAttempted *bool) (captureOutcome, error) {
+func (t *screenshotTool) executeCaptureInner(ctx context.Context, args json.RawMessage, charge bool, refund *func(), captureAttempted *bool) (captureOutcome, error) {
 	invalid := func(format string, v ...any) (captureOutcome, error) {
 		return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf(format, v...)}
 	}
@@ -749,12 +760,13 @@ func (t *screenshotTool) executeCaptureInner(ctx context.Context, args json.RawM
 	// per turn, max 120 per hour on the SHARED capture budget
 	// (F-A23W2-14) — unless this is ground's embedded capture,
 	// which already paid for the grounding (charge=false).
-	if err := t.checkRateLimit(charge); err != nil {
+	receipt, err := t.checkRateLimitFor(ctx, charge)
+	if err != nil {
 		return denied("%v", err)
 	}
 	// D15: only a charge this call actually paid can refund;
 	// the rate-limit denial above returns before this is set.
-	*charged = charge
+	*refund = receipt
 
 	// Sensitive-window union BEFORE capturing anything (plan
 	// §5.3; sensitive-capture slice 3, contract D6-D8): a
@@ -843,7 +855,7 @@ func (t *screenshotTool) executeCaptureInner(ctx context.Context, args json.RawM
 	if err != nil {
 		return failed("cannot resolve the screenshot directory: %v", err)
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensureScreenshotDir(dir); err != nil {
 		return failed("cannot create the screenshot directory: %v", err)
 	}
 	t.pruneOld(dir)
@@ -1484,23 +1496,30 @@ func sanitiseDesktop(s string) string {
 // grounding already paid) but still enforces the min-interval
 // and records the call time.
 func (t *screenshotTool) checkRateLimit(charge bool) error {
+	_, err := t.checkRateLimitFor(context.Background(), charge)
+	return err
+}
+func (t *screenshotTool) checkRateLimitFor(ctx context.Context, charge bool) (func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
 	if !t.lastCall.IsZero() && now.Sub(t.lastCall) < screenshotMinInterval {
-		return fmt.Errorf("screenshot rate limit: at most one capture per second (last capture %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
+		return nil, fmt.Errorf("screenshot rate limit: at most one capture per second (last capture %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
+	var refund func()
 	if charge {
 		maxPerTurn, maxPerHour := captureLimits(t.mode)
-		if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
+		var err error
+		refund, err = t.budget.ChargeFor(ctx, now, maxPerTurn, maxPerHour)
+		if err != nil {
 			if errors.Is(err, errCaptureBudgetTurn) {
-				return fmt.Errorf("screenshot rate limit: at most %d captures per turn", maxPerTurn)
+				return nil, fmt.Errorf("screenshot rate limit: at most %d captures per turn", maxPerTurn)
 			}
-			return fmt.Errorf("screenshot rate limit: at most %d captures per hour", maxPerHour)
+			return nil, fmt.Errorf("screenshot rate limit: at most %d captures per hour", maxPerHour)
 		}
 	}
 	t.lastCall = now
-	return nil
+	return refund, nil
 }
 
 // knownNonPlasmaDesktops are XDG_CURRENT_DESKTOP tokens for
@@ -1598,6 +1617,49 @@ func (t *screenshotTool) screenshotDir() (string, error) {
 		return "", fmt.Errorf("cannot determine the home directory: %v", err)
 	}
 	return filepath.Join(home, ".orion", "screenshots"), nil
+}
+
+// ensureScreenshotDir creates the screenshots dir (0700) when
+// missing and refuses a symlinked or non-directory final
+// component (shotdir1335): MkdirAll alone no-ops on a planted
+// ~/.orion/screenshots symlink, after which the capture backend
+// writes the raw PNG — and writeScreenshotFile the finished
+// screenshot — through the link outside the intended dir while
+// the reported path still reads ~/.orion/screenshots/... .
+// shotprune1331 guarded only the prune sweep; stageForUser
+// already refuses a symlinked staging dir. Only the final
+// component is Lstat'ed (Clean first, so a trailing-slash/dot
+// spelling cannot make Lstat follow the link), so a symlinked
+// ~/.orion ancestor (relocated data dir) stays allowed; an
+// absent dir is created, checked pre+post MkdirAll like the
+// saver pattern. Behaviour change: a legitimately symlinked
+// screenshots dir is refused for capture too — point ~/.orion
+// at the real dir instead. Residual: a dir swapped for a
+// symlink after the check still redirects the backend's
+// path-based write (external capture binaries take a path, so
+// no fd anchoring is possible in this slice).
+func ensureScreenshotDir(dir string) error {
+	dir = filepath.Clean(dir)
+	check := func() error {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("screenshot directory %q is a symlink or not a directory; refusing to capture through it", dir)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return check()
 }
 
 // writeFileExclusive writes data to a NEW file at path
@@ -1778,8 +1840,45 @@ func (t *screenshotTool) stageForUser(encoded []byte, ext, stamp string) (string
 // kill/crash leftover — the deferred cleanup never ran — so it is
 // swept here, on the next capture, instead of lingering for the
 // full 24 h. Finished screenshot-* files keep the 24 h retention.
+//
+// shotprune1331: a symlinked (or non-directory) screenshots dir
+// itself is refused — plain os.ReadDir followed a planted
+// ~/.orion/screenshots symlink and the sweep deleted old files
+// outside it. Clean first so a trailing-slash/dot spelling
+// cannot make Lstat follow the link; only the final component
+// is checked, so a symlinked ancestor stays allowed.
+// Enumeration and removal go through an os.OpenRoot anchored
+// at the parent dir (the cronchats1328/reviewroots1321 shape)
+// so a dir swapped for a symlink after the Lstat check cannot
+// make the sweep escape either. Entry symlinks were never an
+// escape (DirEntry.Info reports the link itself and Remove
+// deletes the link, not its target) and keep that behaviour.
+// Behaviour change: a legitimately symlinked screenshots dir
+// is no longer pruned; capture itself is unaffected.
 func (t *screenshotTool) pruneOld(dir string) {
-	entries, err := os.ReadDir(dir)
+	clean := filepath.Clean(dir)
+	info, err := os.Lstat(clean)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	parent, base := filepath.Split(clean)
+	if base == "" || base == "." || base == ".." {
+		return
+	}
+	if parent == "" {
+		parent = "."
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	shots, err := root.Open(base)
+	if err != nil {
+		return
+	}
+	defer shots.Close()
+	entries, err := shots.ReadDir(-1)
 	if err != nil {
 		return
 	}
@@ -1795,12 +1894,12 @@ func (t *screenshotTool) pruneOld(dir string) {
 		}
 		if strings.HasPrefix(e.Name(), "capture-") {
 			if info.ModTime().Before(rawCutoff) {
-				_ = os.Remove(filepath.Join(dir, e.Name()))
+				_ = root.Remove(filepath.Join(base, e.Name()))
 			}
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+			_ = root.Remove(filepath.Join(base, e.Name()))
 		}
 	}
 }

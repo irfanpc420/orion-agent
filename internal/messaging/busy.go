@@ -135,6 +135,27 @@ type busyState struct {
 	// that replies to one of them is "related" — it steers into
 	// this run instead of queueing.
 	sentIDs map[int64]struct{}
+	// pendingMsg counts turn-message creation sends in flight
+	// (card / streamed reply) whose Telegram message id the
+	// gateway has not noted yet (ciflake1352). The user can see
+	// — and reply to — such a message as soon as Telegram
+	// creates it, which can be before the send response is
+	// processed here; a queue-mode reply decision made in that
+	// window misreads a related reply as unrelated and queues
+	// it instead of steering. pendingChanged is closed (and
+	// replaced) whenever a pending send completes, waking
+	// waitTurnMessage waiters. Guarded by mu.
+	pendingMsg     int
+	pendingChanged chan struct{}
+	// maxKnownID is the largest Telegram message id seen in
+	// this chat so far (noted turn messages, arrivals, the
+	// triggering message). pendingFloor is maxKnownID captured
+	// when the first pending creation send began: ids increase
+	// within a chat, so a reply to an id <= pendingFloor can
+	// never be that in-flight creation and must not wait for
+	// it (hungsend1354). Guarded by mu.
+	maxKnownID   int64
+	pendingFloor int64
 	// interrupted is set when an arrival cancelled this run.
 	interrupted bool
 	// ctx is the context the running turn (main or leftover)
@@ -175,6 +196,18 @@ func (s *busyState) noteEvent(ev core.ProgressEvent) {
 			s.tool = ""
 		}
 	}
+}
+
+// snapshot returns the running turn's latest step and tool — the
+// F14 checkpoint seed recorded with the durable turn job when the
+// turn detaches, so a restart reports where it actually was.
+func (s *busyState) snapshot() (step int, tool string) {
+	if s == nil {
+		return 0, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.step, s.tool
 }
 
 // detail renders the parenthesised live detail for the ack, e.g.
@@ -263,12 +296,13 @@ func (g *TelegramGateway) handleBusyArrival(ctx context.Context, chatID int64, s
 	// that run, so it is steered into it (when the run still accepts)
 	// even in the default queue mode. No text markers: the
 	// reply-chain is the owner's own signal.
-	if mode == BusyModeQueue && st.isTurnMessage(upd.Message.ReplyToID()) && canSteer {
+	if mode == BusyModeQueue && canSteer && st.waitTurnMessage(ctx, upd.Message.ReplyToID(), pendingTurnMessageWait) {
 		if g.steerFor(chatID, text, upd.UpdateID) {
 			g.sendBusyAck(ctx, chatID, st, BusyModeSteer, false)
 			return true
 		}
 	}
+	st.noteSeenID(upd.Message.MessageID)
 	switch mode {
 	case BusyModeQueue:
 		// S2: persist the message in the chat's inbox BEFORE the
@@ -733,6 +767,131 @@ func (g *TelegramGateway) cancelQuestionForChat(chatID int64) bool {
 	return q.CancelForChat(chatID)
 }
 
+// pendingTurnMessageWait bounds how long a queue-mode reply
+// decision waits for an in-flight turn-message send to note its
+// id (ciflake1352). The send normally completes in milliseconds;
+// the bound only stops a hung Bot API call from holding the
+// arrival's handler (and its semaphore slot) for the full HTTP
+// timeout — past it the reply queues, the pre-fix behaviour.
+const pendingTurnMessageWait = 5 * time.Second
+
+// beginTurnMessageSend records that a turn-message creation send
+// (card / streamed reply) is starting: until the matching
+// endTurnMessageSend, a reply to the message being created must
+// not be decided as unrelated (ciflake1352).
+func (s *busyState) beginTurnMessageSend() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingChanged == nil {
+		s.pendingChanged = make(chan struct{})
+	}
+	if s.pendingMsg == 0 {
+		s.pendingFloor = s.maxKnownID
+	}
+	s.pendingMsg++
+}
+
+// noteSeenID records a Telegram message id seen in this chat,
+// raising the floor future pending sends capture
+// (hungsend1354). It never raises an already-captured
+// pendingFloor, so a related reply arriving during a pending
+// send still waits and steers.
+func (s *busyState) noteSeenID(id int64) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.mu.Lock()
+	if id > s.maxKnownID {
+		s.maxKnownID = id
+	}
+	s.mu.Unlock()
+}
+
+// endTurnMessageSend completes a beginTurnMessageSend: id is the
+// created message id (0 when the send failed, or when the id was
+// already noted via noteMessageID before this call). Waiters in
+// waitTurnMessage wake and re-check.
+func (s *busyState) endTurnMessageSend(id int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id != 0 {
+		if s.sentIDs == nil {
+			s.sentIDs = map[int64]struct{}{}
+		}
+		s.sentIDs[id] = struct{}{}
+		if id > s.maxKnownID {
+			s.maxKnownID = id
+		}
+	}
+	if s.pendingMsg > 0 {
+		s.pendingMsg--
+	}
+	if s.pendingChanged != nil {
+		close(s.pendingChanged)
+		s.pendingChanged = make(chan struct{})
+	}
+}
+
+// waitTurnMessage reports whether id is one of this turn's own
+// messages, first waiting (bounded by timeout) for any in-flight
+// turn-message send to note its id (ciflake1352): the reply can
+// legitimately arrive after Telegram created the card but before
+// this gateway processed the send response, and deciding then
+// would queue a related reply instead of steering it. With no
+// send pending it is exactly isTurnMessage, so an unrelated
+// reply is never delayed.
+func (s *busyState) waitTurnMessage(ctx context.Context, id int64, timeout time.Duration) bool {
+	if s == nil || id == 0 {
+		return false
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		if _, ok := s.sentIDs[id]; ok {
+			s.mu.Unlock()
+			return true
+		}
+		if s.pendingMsg == 0 || id <= s.pendingFloor {
+			// No send pending, or the reply target predates
+			// everything known when the pending send began —
+			// it cannot be the in-flight creation, so an
+			// unrelated old reply never waits on a hung send
+			// (hungsend1354).
+			s.mu.Unlock()
+			return false
+		}
+		if s.pendingChanged == nil {
+			s.pendingChanged = make(chan struct{})
+		}
+		changed := s.pendingChanged
+		s.mu.Unlock()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return s.isTurnMessage(id)
+		}
+		timer := time.NewTimer(remaining)
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-ctxDone:
+			timer.Stop()
+			return s.isTurnMessage(id)
+		case <-timer.C:
+			return s.isTurnMessage(id)
+		}
+	}
+}
+
 // noteMessageID records a Telegram message id produced by this run
 // (streamed reply, activity card) so a reply to it counts as a
 // follow-up about the running turn.
@@ -745,6 +904,9 @@ func (s *busyState) noteMessageID(id int64) {
 		s.sentIDs = map[int64]struct{}{}
 	}
 	s.sentIDs[id] = struct{}{}
+	if id > s.maxKnownID {
+		s.maxKnownID = id
+	}
 	s.mu.Unlock()
 }
 

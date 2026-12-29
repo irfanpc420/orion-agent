@@ -1502,7 +1502,7 @@ func newGroundToolWithBudgetMode(budget *CaptureBudget, owner bool, mode accessm
 		budgetOwner: owner,
 		mode:        mode,
 		shot:        newScreenshotToolWithBudgetMode(budget, false, mode),
-		lookPath:    exec.LookPath,
+		lookPath:    helperLookPath1234,
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,
 	}
@@ -1670,7 +1670,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 
 	// Rate limits (M1 discipline): min 1s between groundings, max
 	// 15 per turn, max 120 per hour.
-	if err := t.checkRateLimit(); err != nil {
+	if _, err := t.checkRateLimitFor(ctx); err != nil {
 		return denied("%v", err)
 	}
 
@@ -2427,14 +2427,25 @@ func (t *groundTool) defaultRunKWinHelper(ctx context.Context, helperPath string
 func runHelperProcess(ctx context.Context, name string, args []string, timeout time.Duration) ([]byte, error) {
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.Command(name, args...)
+	// groundpath1234: resolve against the helper env's PATH
+	// (~/.local/bin guaranteed), not the daemon PATH — a
+	// user-installed python3 was "not found" although
+	// shell_exec finds the same bare name. Slash names keep
+	// exec.LookPath semantics via lookPathInEnv1227.
+	env := helperEnv1234()
+	path, err := lookPathInEnv1227(name, env)
+	if err != nil {
+		return nil, fmt.Errorf("cannot start %s: %v", name, err)
+	}
+	cmd := exec.Command(path, args...)
 	// Scrubbed env (audit P1-3/P2-5): the helper needs the
 	// desktop session (DISPLAY/WAYLAND_DISPLAY/XDG_RUNTIME_DIR
 	// survive scrubEnv; DBUS_SESSION_BUS_ADDRESS is kept by name,
 	// r254) but never the daemon's credentials. r549:
 	// discovered session vars fill what the daemon env lacked
-	// (sessionenv549.go).
-	cmd.Env = childEnv549(scrubEnvKeeping("DBUS_SESSION_BUS_ADDRESS"))
+	// (sessionenv549.go). env is that plus the groundpath1234
+	// ~/.local/bin PATH guarantee above.
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Stdout capped too (r321b): it was a bare bytes.Buffer, so
 	// a spewing helper buffered unbounded in the daemon for the
@@ -2493,21 +2504,26 @@ func runHelperProcess(ctx context.Context, name string, args []string, timeout t
 // the actual limit for the mode ("at most 15 groundings per
 // turn" default, 150 full).
 func (t *groundTool) checkRateLimit() error {
+	_, err := t.checkRateLimitFor(context.Background())
+	return err
+}
+func (t *groundTool) checkRateLimitFor(ctx context.Context) (func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
 	if !t.lastCall.IsZero() && now.Sub(t.lastCall) < groundMinInterval {
-		return fmt.Errorf("ground rate limit: at most one grounding per second (last grounding %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
+		return nil, fmt.Errorf("ground rate limit: at most one grounding per second (last grounding %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
 	maxPerTurn, maxPerHour := captureLimits(t.mode)
-	if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
+	refund, err := t.budget.ChargeFor(ctx, now, maxPerTurn, maxPerHour)
+	if err != nil {
 		if errors.Is(err, errCaptureBudgetTurn) {
-			return fmt.Errorf("ground rate limit: at most %d groundings per turn", maxPerTurn)
+			return nil, fmt.Errorf("ground rate limit: at most %d groundings per turn", maxPerTurn)
 		}
-		return fmt.Errorf("ground rate limit: at most %d groundings per hour", maxPerHour)
+		return nil, fmt.Errorf("ground rate limit: at most %d groundings per hour", maxPerHour)
 	}
 	t.lastCall = now
-	return nil
+	return refund, nil
 }
 
 // gateGroundSummary is the D10 summary title/app gate. It

@@ -24,6 +24,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,12 +48,21 @@ const (
 	sessionEnv549MaxValue = 512
 )
 
+// systemctlSystemPaths1253 are the standard system locations
+// probed when the daemon PATH cannot resolve systemctl
+// (ctlpath1253). Var = test seam; the daemon never reassigns.
+var systemctlSystemPaths1253 = []string{"/usr/bin/systemctl", "/bin/systemctl"}
+
 // sessionEnvProbe549 is the discovery exec seam (tests stub it).
 // It returns raw `systemctl --user show-environment` output.
 var sessionEnvProbe549 = func(ctx context.Context) (string, error) {
+	ctl, err := resolveSystemctlPath1253()
+	if err != nil {
+		return "", err
+	}
 	cctx, cancel := context.WithTimeout(ctx, sessionEnv549Timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "systemctl", "--user", "show-environment")
+	cmd := exec.CommandContext(cctx, ctl, "--user", "show-environment")
 	// Scrubbed env: systemctl needs XDG_RUNTIME_DIR (survives
 	// scrub) to reach the user manager, never daemon credentials.
 	cmd.Env = scrubEnv()
@@ -71,6 +81,28 @@ var sessionEnvProbe549 = func(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return stdout.String(), nil
+}
+
+// resolveSystemctlPath1253 resolves systemctl on the daemon
+// PATH; on failure or a non-absolute result (relative entry,
+// ErrDot shape) it falls back to the standard system locations,
+// executable regular file only, so a cwd-planted systemctl can
+// never shadow the system one (ctlpath1253, prlimitpath1252
+// shape). Failure stays an honest error: discovery fail-closed.
+func resolveSystemctlPath1253() (string, error) {
+	p, err := exec.LookPath("systemctl")
+	if err == nil && filepath.IsAbs(p) {
+		return p, nil
+	}
+	for _, cand := range systemctlSystemPaths1253 {
+		if fi, serr := os.Stat(cand); serr == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", exec.ErrNotFound
 }
 
 var (
@@ -148,7 +180,16 @@ func sessionGetenv549(base func(string) string) func(string) string {
 
 // childEnv549 appends discovered session vars missing from env,
 // so capture backends and helpers inherit the graphical session
-// the daemon env lacked. Existing entries are never overridden.
+// the daemon env lacked. Priority (F36): an explicit child entry
+// wins — present even when empty, it is a decision, not an
+// absence — and discovery fills only keys absent from env. The
+// parent process env is never consulted: env is the child's
+// explicit exec environment, so a key present in the parent but
+// absent here reaches the child only through this fill, and
+// gating the fill on os.Getenv made the result depend on
+// whether the daemon (or test runner) itself sat inside a
+// desktop session, silently dropping the var on exactly those
+// hosts.
 func childEnv549(env []string) []string {
 	sessionEnv549Mu.Lock()
 	cached := sessionEnv549Cached
@@ -163,7 +204,7 @@ func childEnv549(env []string) []string {
 	}
 	out := env
 	for key, value := range cached {
-		if !present[key] && os.Getenv(key) == "" {
+		if !present[key] {
 			out = append(out, key+"="+value)
 		}
 	}

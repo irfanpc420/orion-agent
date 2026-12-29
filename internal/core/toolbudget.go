@@ -119,30 +119,18 @@ type toolTurnState struct {
 	// nd is the r400 repeat-plain-navigate dedup state
 	// (browsernavdedup400b.go).
 	nd navDedupState
-	// cf is the r404 first-plain-navigate chain-force state
+	// cf is the armed type/click leg bookkeeping state
 	// (browserchainforce404.go).
 	cf chainForceState
-	// cs is the r409 deterministic chain-synthesis intent
-	// extracted from owner input (browserchainsynth409.go).
-	cs chainSynth409
-	// shot549 is the r549 screenshot-intent forcing state
-	// (shot549.go).
-	shot549 shotForceState549
-	// mc583 is the r583 deterministic media chain state
-	// (mediachain583.go).
-	mc583 mediaChainState583
-	// wx663 is the r663 deterministic weather state
-	// (weather663.go): armed intent, exact lean evidence call,
-	// deterministic Bengali final.
-	wx663 weatherState663
-	// r432 clickrepair state (browserclickrepair432.go): last
-	// successful browser origin for expect_origin fill, invalid
-	// browser call count for the terminal trip, and once-per-leg
-	// repair marks.
-	lastOrigin432     string
+	// captureDenial18 is the F18 denied-capture anti-bypass
+	// state (capturedenial18.go): armed only by a gate-denied
+	// screenshot/ground proposal, never by input words.
+	captureDenial18 captureDenialState18
+	// networkDenial is the network gate-denial terminal guard
+	// state (networkdenial.go): armed only by an owner-denied
+	// ClassNetwork proposal, never by input words.
+	networkDenial     networkDenialState
 	invalidBrowser432 int
-	repairedClick432  bool
-	repairedType432   bool
 	// invalidCalls592 is the r592 consecutive invalid-argument
 	// call count (invalidcall592.go); any success resets it.
 	invalidCalls592 int
@@ -153,6 +141,9 @@ type toolTurnState struct {
 	// call count (invalidargs594.go); any non-failed outcome
 	// resets it.
 	invalidArgs594 int
+	// rs1182 is the r1182/r1195 task-scoped identical-success
+	// counts by failKey (repeat1182.go).
+	rs1182 map[string]*repeatSuccessState1182
 	// deniedCalls596 is the r596 consecutive denied call
 	// count (deniedcall596.go); any non-failed outcome
 	// resets it.
@@ -198,11 +189,12 @@ type FailLoopError struct {
 	// open) and requested again unchanged instead of chaining
 	// the type/click in one call.
 	NavRepeat bool
-	// ShotCapture549 marks the r549 stop: on a screenshot-intent
-	// turn the model attempted its own shell/code screen capture
-	// again after the own-capture block stub. Attempts is how
-	// many own-capture attempts were refused.
-	ShotCapture549 bool
+	// CaptureDenial18 marks the F18 stop: after the owner denied
+	// a screenshot/ground proposal, the model attempted its own
+	// shell/code screen capture again after the own-capture
+	// block stub. Attempts is how many own-capture attempts were
+	// refused.
+	CaptureDenial18 bool
 	// InvalidCall592 marks the r592 stop: consecutive tool
 	// calls whose arguments were not a JSON object (never
 	// executed) reached the threshold with varying payloads
@@ -229,9 +221,34 @@ type FailLoopError struct {
 	// evading the identical-call/same-error guards. Attempts
 	// is how many consecutive denied calls preceded the stop.
 	DeniedCall596 bool
+	// RepeatSuccess1182 marks the r1182 stop: an eligible tool
+	// succeeded identically (same canonical arguments, same
+	// result, consecutively) maxIdenticalSuccesses1182 times,
+	// was refused once with a steering stub, and was requested
+	// again unchanged. Attempts is how many identical
+	// successes preceded the stop.
+	RepeatSuccess1182 bool
+	// NetworkGateDenial marks the network gate-denial stop
+	// (networkdenial.go): either a network tool's approval could
+	// not be requested at all (GateDenialSource prompt-failed,
+	// Tool is the denied tool, LastError the gate
+	// reason), or a further network tool was requested after the
+	// owner declined one (GateDenialSource prompt, Tool is the
+	// refused bypass tool, DeniedTool the owner-declined tool).
+	NetworkGateDenial bool
+	GateDenialSource  string
+	DeniedTool        string
 }
 
 func (e *FailLoopError) Error() string {
+	if e.NetworkGateDenial && e.DeniedTool != "" {
+		return fmt.Sprintf("core: stopped a network-denial bypass: tool %q was not executed because the owner declined the network tool call %q this turn — a denial is not routed around with another network tool; report the denial to the owner",
+			e.Tool, e.DeniedTool)
+	}
+	if e.NetworkGateDenial {
+		return fmt.Sprintf("core: stopped after an approval-gate denial: tool %q was denied because approval could not be requested (%s) — this is not an owner decline; nobody could be asked this turn, so trying another network tool cannot succeed. Re-run interactively or with --yes to approve gated tools",
+			e.Tool, e.LastError)
+	}
 	if e.DesktopFailFast {
 		return fmt.Sprintf("core: stopped by desktop fail-fast: launch and browser both failed this turn and observation was requested again after a no-retry warning (last tool %q); whether the page opened is unknown; failure reasons: %s — report the failure to the owner or change the approach",
 			e.Tool, e.LastError)
@@ -244,8 +261,8 @@ func (e *FailLoopError) Error() string {
 		return fmt.Sprintf("core: stopped a repeat-navigate loop: tool %q was asked to navigate plain to the already-open page again after a dedup warning instead of chaining the type/click in one call — act on the open page, change the approach, or ask the owner how to proceed",
 			e.Tool)
 	}
-	if e.ShotCapture549 {
-		return fmt.Sprintf("core: stopped a screenshot own-capture loop: tool %q was asked to capture the screen via shell/code again after the own-capture block (%d attempts refused) instead of using the screenshot tool — read the delivered screenshot image or report to the owner",
+	if e.CaptureDenial18 {
+		return fmt.Sprintf("core: stopped a screenshot own-capture loop: tool %q was asked to capture the screen via shell/code again after the owner denied a capture this turn (%d attempts refused) — do not bypass the denial, report it to the owner",
 			e.Tool, e.Attempts)
 	}
 	if e.ObservationLoop {
@@ -267,6 +284,10 @@ func (e *FailLoopError) Error() string {
 	if e.DeniedCall596 {
 		return fmt.Sprintf("core: stopped a denied-call loop: %d consecutive tool calls were refused by policy and never executed (last from tool %q); last failure: %s — do not retry denied actions with varied payloads, change the approach, or ask the owner how to proceed",
 			e.Attempts, e.Tool, e.LastError)
+	}
+	if e.RepeatSuccess1182 {
+		return fmt.Sprintf("core: stopped a repeat-success loop: tool %q succeeded %d times with identical arguments and an unchanged result and was requested again unchanged after a no-repeat warning — use the result already gathered, change the approach, or ask the owner how to proceed",
+			e.Tool, e.Attempts)
 	}
 	if e.SameError {
 		return fmt.Sprintf("core: stopped a fail loop: the identical tool error occurred %d times this turn (last from tool %q); last failure: %s — change the approach or ask the owner how to proceed",
@@ -548,8 +569,18 @@ func (s *toolTurnState) sweepStore(root *os.Root) {
 
 // failKey identifies one exact call: folded tool name plus
 // canonical arguments (key order and whitespace do not make a
-// repeat a different call).
+// repeat a different call). shell_exec/code_exec key on
+// their schema-known fields instead (r1247, repeat1182.go):
+// struct unmarshal honours case variants and ignores junk
+// fields, so raw canonical arguments let an identical
+// failing call evade the guard by varying either. The
+// timeout value stays in this key (a longer timeout after
+// timeout failures is a legitimate change, r1219); only
+// its key case folds.
 func failKey(toolName, arguments string) string {
+	if key, ok := semanticCallKey1247(toolName, arguments, true); ok {
+		return key
+	}
 	return permissions.NormalizeToolName(toolName) + "\x00" + CanonicalToolArguments(arguments)
 }
 
@@ -594,7 +625,7 @@ func dedupableTool(name string) bool {
 // the turn continues, and the stub points the model at the
 // result it already has instead of another full copy.
 func (s *toolTurnState) checkDedup(toolName, arguments string) bool {
-	return dedupableTool(toolName) && s.successes[failKey(toolName, arguments)]
+	return dedupableTool(toolName) && s.successes[dedupKey1246(toolName, arguments)]
 }
 
 // dedupStubResult is the short model-facing answer for a deduped
@@ -661,8 +692,10 @@ func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure
 	// on every outcome (failure arms a leg, success clears it).
 	s.recordDesktopOutcome(toolName, countAsFailure, resultText)
 	key := failKey(toolName, arguments)
-	s.recordChainForceOutcome404(toolName, arguments)
 	if countAsFailure {
+		// r1195: a failure does not reset the task-scoped
+		// identical-success counts (repeat1182.go); the
+		// identical-failure guard owns the failure itself.
 		// r432: second invalid browser call trips terminally.
 		s.recordInvalidBrowser432(toolName, arguments, resultText)
 		// r592: third consecutive invalid-argument call (any
@@ -685,9 +718,6 @@ func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure
 	// r592: a success is correction/progress proof; the
 	// consecutive invalid-argument count resets.
 	s.invalidCalls592 = 0
-	// r432: remember the successful browser origin for
-	// standalone expect_origin repair fill.
-	s.recordOrigin432(toolName, arguments)
 	// Round 290: fold the success into the observation-loop guard
 	// (observation success may arm it; any other success is progress
 	// and resets it).
@@ -700,6 +730,9 @@ func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure
 	// dedup guard (a plain navigate arms it; any other success
 	// is intervening observation/progress and resets it).
 	s.recordNavDedupSuccess400b(toolName, arguments)
+	// r1182/r1195: fold the success into the task-scoped
+	// identical-success counts (repeat1182.go).
+	s.recordRepeatSuccess1182(toolName, arguments, resultText)
 	// Round 221 dedup bookkeeping on success: a dedupable
 	// success arms the stub for an identical repeat; any other
 	// success may have changed the world (a write, a launch, a
@@ -709,7 +742,7 @@ func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure
 		if s.successes == nil {
 			s.successes = map[string]bool{}
 		}
-		s.successes[key] = true
+		s.successes[dedupKey1246(toolName, arguments)] = true
 	} else {
 		clear(s.successes)
 	}

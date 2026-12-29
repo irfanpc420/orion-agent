@@ -14,11 +14,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
@@ -237,8 +241,10 @@ type TelegramGateway struct {
 	// the same chat when it finishes (see detach.go).
 	detachAfter time.Duration
 	// detachAcked dedupes the detach ack per (chat, update) so a
-	// redelivered update can never ack twice.
-	detachAcked sync.Map
+	// redelivered update can never ack twice. Bounded (F14):
+	// confirmed keys are evicted, hard cap as backstop — see
+	// detachAckSet in detach.go.
+	detachAcked detachAckSet
 	// turnJobsRecovered guards S9-5 recovery to once per process.
 	turnJobsRecovered atomic.Bool
 	// turnMu guards turnCount/turnIdle: the in-flight turn-work
@@ -539,19 +545,30 @@ func (g *TelegramGateway) logf(format string, args ...any) {
 }
 
 // sendFinalReply sends a user-visible final reply (the turn's
-// answer, an apology, or an honest cannot-process note) and logs
-// any failure with the chat id and the transport error — never the
-// message content. These sends used to discard the error (_ =),
-// so a lost final reply left no trace anywhere (P0 #10). There is
-// deliberately no retry here: SendMessage has no idempotency key
-// and splits long text into chunks, so a blind re-send could
-// duplicate chunks that already landed; rate-limit handling
-// belongs in the send path itself. A failed send still never
+// answer, an apology, or an honest cannot-process note) and
+// returns its delivery outcome (F13: delivered / partial /
+// failed / unknown with sent-parts accounting), logging any
+// unconfirmed outcome with the chat id — never the message
+// content. There is deliberately no retry here: SendMessage has
+// no idempotency key and splits long text into chunks, so a
+// blind re-send could duplicate chunks that already landed;
+// rate-limit handling belongs in the send path itself, and an
+// unconfirmed final is kept durably by the caller's
+// finalDelivery tracker for recovery. A failed send still never
 // fails the turn or polling.
-func (g *TelegramGateway) sendFinalReply(ctx context.Context, chatID int64, what, text string) {
-	if err := g.SendMessage(ctx, chatID, text); err != nil {
-		g.logf("telegram poll: %s to chat %d failed: %v", what, chatID, err)
+func (g *TelegramGateway) sendFinalReply(ctx context.Context, chatID int64, what, text string) deliveryResult {
+	return g.sendFinalReplyParts(ctx, chatID, what, text, nil)
+}
+
+// sendFinalReplyParts is sendFinalReply with a sent-parts
+// accounting hook, run after each confirmed chunk.
+func (g *TelegramGateway) sendFinalReplyParts(ctx context.Context, chatID int64, what, text string, onConfirmed func(sent int) error) deliveryResult {
+	res := g.sendTextParts(ctx, chatID, text, 0, onConfirmed)
+	if !res.confirmed() {
+		g.logf("telegram poll: %s to chat %d %s (%d/%d parts confirmed): %v",
+			what, chatID, res.Outcome, res.SentParts, res.TotalParts, res.Err)
 	}
+	return res
 }
 
 // logReceivedUpdate records one update GetUpdates returned: its id,
@@ -669,5 +686,51 @@ func NewTelegramGateway(token string, opts ...GatewayOption) (*TelegramGateway, 
 	if g.baseURL == "" {
 		g.baseURL = "https://api.telegram.org"
 	}
+	if err := validateTelegramBaseURL(g.baseURL); err != nil {
+		return nil, err
+	}
 	return g, nil
+}
+
+// validateTelegramBaseURL refuses Bot API base shapes that would
+// swallow, misdirect or expose the bot token. Every consumer joins
+// the endpoint by concatenation (base + "/bot<token>/<method>":
+// callOnce, the media upload, the file download), so a query puts
+// the token in the query string (logged by proxies; overwritten
+// when callOnce sets its own params, leaving a request to "/") and
+// a fragment swallows token and method entirely (never sent, the
+// bot polls "/" and looks merely deaf). Userinfo spoofs the named
+// host (https://api.telegram.org@evil sends the token to evil) and
+// its password echoes in *url.Error, which g.redact does not scrub
+// (it replaces only the token). An empty hostname (https://:443)
+// dials localhost with the token. Plain http to a non-loopback
+// host sends the token in the path in cleartext; loopback http
+// stays legal for httptest fakes and a local self-hosted Bot API
+// server, and a path prefix stays legal for reverse proxies.
+// Whitespace, a non-http(s) scheme and an out-of-range port fail
+// only opaquely mid-poll today. The errors echo no part of the URL
+// (it can carry a secret; baseecho1244). Mirrors
+// validateDiscordRESTBaseURL (discordrest1261). tgbase1262.
+func validateTelegramBaseURL(raw string) error {
+	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+		return errors.New("messaging: telegram base URL must not contain whitespace (check ORION_TELEGRAM_BASE_URL)")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.Hostname() == "" || u.User != nil ||
+		u.ForceQuery || u.RawQuery != "" || strings.Contains(raw, "#") {
+		return errors.New("messaging: telegram base URL must be an http(s) URL with a named host and no userinfo, query or fragment (check ORION_TELEGRAM_BASE_URL)")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return errors.New("messaging: telegram base URL port must be 1-65535 (check ORION_TELEGRAM_BASE_URL)")
+		}
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return errors.New("messaging: telegram base URL must use https for a non-loopback host (the bot token must not travel in cleartext)")
+		}
+	}
+	return nil
 }

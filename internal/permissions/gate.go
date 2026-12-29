@@ -96,7 +96,7 @@ const (
 	// in none of the maps also classifies destructive (fail-closed).
 	ClassDestructive
 	// ClassNetwork tools send data off the machine or fetch remote
-	// content the model then acts on: 12 tools in the networkTools
+	// content the model then acts on: 13 tools in the networkTools
 	// map below, plus every mcp__<server>__<tool> by prefix rule.
 	ClassNetwork
 )
@@ -186,6 +186,9 @@ var networkTools = map[string]bool{
 	"geocode":         true,
 	"reverse_geocode": true,
 	"route":           true,
+	// weather (F21): the place/coords and date range leave the
+	// machine to the geocoder + forecast provider, like geocode.
+	"weather": true,
 }
 
 // safeTools are the tools that run without approval. This is an
@@ -670,7 +673,7 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		key = "url"
 	case "web_search":
 		key = "query"
-	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode":
+	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode", "weather":
 		// P2-2: every egress argument on the card, not just the
 		// first field — coordinates/near/radius and route
 		// destination+mode leave the machine exactly like
@@ -698,7 +701,7 @@ const maxLocationSummaryRunes = 640
 
 func isLocationTool(tool string) bool {
 	switch NormalizeToolName(tool) {
-	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode":
+	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode", "weather":
 		return true
 	}
 	return false
@@ -796,6 +799,24 @@ func locationSummary(tool string, raw map[string]json.RawMessage) string {
 		addText("mode", "mode")
 	case "reverse_geocode":
 		centre()
+	case "weather":
+		// Every egress field on the card: place or coords, the
+		// explicit date range, granularity/hour window,
+		// part-of-day, timezone and units.
+		addText("", "place")
+		centre()
+		addText("granularity", "granularity")
+		addText("from", "start_date")
+		addText("to", "end_date")
+		if v, ok := num("start_hour"); ok {
+			parts = append(parts, "start_hour "+v)
+		}
+		if v, ok := num("end_hour"); ok {
+			parts = append(parts, "end_hour "+v)
+		}
+		addText("part_of_day", "part_of_day")
+		addText("timezone", "timezone")
+		addText("units", "units")
 	}
 	return strings.Join(parts, " · ")
 }
@@ -1707,8 +1728,21 @@ func (g *Gate) Timeout() time.Duration {
 // (M-G5), except a plain safe-tool pass, which is not an approval
 // decision; a nil gate records nothing.
 func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string, context.Context) {
+	approved, reason, _, approvedCtx := g.CheckDetailed(ctx, tool, args)
+	return approved, reason, approvedCtx
+}
+
+// CheckDetailed is Check plus the typed decision source (the same
+// value recorded in DecisionRecord.Source, without any audit
+// source prefix): "prompt"/"prompt-never" is an owner decline,
+// "prompt-failed" means the prompter itself failed so nobody was
+// asked (e.g. non-TTY CLI stdin), "no-approver" means no approver
+// is configured. Callers that must react differently to an owner
+// decline than to a prompt that never reached the owner use this
+// typed signal, never the reason text.
+func (g *Gate) CheckDetailed(ctx context.Context, tool, args string) (bool, string, string, context.Context) {
 	if g == nil {
-		return true, "", ctx
+		return true, "", "", ctx
 	}
 	approved, reason, source, identity := g.check(ctx, tool, args)
 	if source != "" {
@@ -1719,9 +1753,9 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string, cont
 		})
 	}
 	if approved && identity != nil {
-		return true, "", withEgressIdentity(ctx, *identity)
+		return true, "", source, withEgressIdentity(ctx, *identity)
 	}
-	return approved, reason, ctx
+	return approved, reason, source, ctx
 }
 
 // check is Check's decision body. The third result names how the

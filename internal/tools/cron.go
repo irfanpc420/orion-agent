@@ -220,6 +220,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -338,6 +339,10 @@ const (
 	// here — unattended turns deny gated tools promptly (F-C3)
 	// instead of waiting for approval.
 	cronTurnTimeout = 10 * time.Minute
+	// Cancellation can become visible before a runner publishes its
+	// already-finishing outcome. Only daemon shutdown gets a bounded
+	// handoff window; owner stop and the hard deadline stay immediate.
+	cronShutdownResultGrace = 250 * time.Millisecond
 	// cronSearchYears bounds the next-run search: a schedule
 	// that cannot fire within 5 years (e.g. Feb 29 on a
 	// non-leap cycle the search somehow misses) is an error,
@@ -900,6 +905,9 @@ func loadCronJobs(s *PlanningStore, dir, key string) (*cronJobsDoc, error) {
 		}
 		return validateCronJobs(raw, cronBucketChatID(s, dir, key)), nil
 	}
+	if err := checkPlanningDir(dir, s.dataDir); err != nil {
+		return nil, err
+	}
 	data, err := readStateFile(filepath.Join(dir, cronJobsFile))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1258,6 +1266,47 @@ type cronBucket struct {
 	chatID int64
 }
 
+// cronChatsEntries lists <dataDir>/chats for the cron bucket
+// scan and the global cap count, refusing a symlinked or
+// non-directory chats final component (cronchats1328): plain
+// os.ReadDir followed a planted chats symlink, so every outside
+// numeric <id> subdir became a scheduler bucket (outside
+// cron.json jobs could fire) and the cap count read outside
+// files. Only the final component is Lstat'ed (Clean first, so
+// a trailing-slash/dot spelling cannot make Lstat follow the
+// link), so a symlinked dataDir ancestor stays allowed; the
+// enumeration itself goes through an os.OpenRoot anchored at
+// dataDir so a chats dir swapped for a symlink after the Lstat
+// check cannot make the listing escape either — the
+// refuseSymlinkReviewChatsDir shape (reviewroots1321). ok is
+// false when chats is absent, refused, or unreadable: callers
+// keep today's semantics for that case (no disk buckets / cap
+// count 0, recorded dirFunc buckets still returned).
+// Behaviour change: a legitimately symlinked <dataDir>/chats is
+// refused for cron enumeration; point dataDir at the real dir.
+func cronChatsEntries(dataDir string) (entries []os.DirEntry, ok bool) {
+	chatsDir := filepath.Join(dataDir, "chats")
+	info, err := os.Lstat(filepath.Clean(chatsDir))
+	if err != nil || !info.IsDir() {
+		return nil, false
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return nil, false
+	}
+	defer root.Close()
+	chats, err := root.Open("chats")
+	if err != nil {
+		return nil, false
+	}
+	defer chats.Close()
+	entries, err = chats.ReadDir(-1)
+	if err != nil {
+		return nil, false
+	}
+	return entries, true
+}
+
 // cronBuckets lists every chat bucket that may hold jobs: the
 // <dataDir>/chats/<id> directories when a data dir is set, the
 // in-memory "chat:<id>" buckets otherwise — and, in both cases,
@@ -1291,8 +1340,8 @@ func (s *PlanningStore) cronBuckets() []cronBucket {
 	var out []cronBucket
 	seenDirs := map[string]struct{}{}
 	if dataDir != "" {
-		entries, err := os.ReadDir(filepath.Join(dataDir, "chats"))
-		if err == nil {
+		entries, ok := cronChatsEntries(dataDir)
+		if ok {
 			for _, e := range entries {
 				if !e.IsDir() {
 					continue
@@ -1510,8 +1559,8 @@ func (s *cronSchedule) minGapWithinLoc(from time.Time, loc *time.Location) (gap 
 // through loadCronJobs on its own bucket).
 func (s *PlanningStore) totalCronJobsLocked() int {
 	if s.dataDir != "" {
-		entries, err := os.ReadDir(filepath.Join(s.dataDir, "chats"))
-		if err != nil {
+		entries, ok := cronChatsEntries(s.dataDir)
+		if !ok {
 			return 0
 		}
 		total := 0
@@ -2635,7 +2684,7 @@ type CronRunner func(ctx context.Context, job CronJob) (string, error)
 type CronScheduler struct {
 	store *PlanningStore
 
-	mu     sync.Mutex // guards runner, allowlistCheck, watcherAuditHook, budgetLoc, tick, log, turnTimeout, maxWorkers, sem
+	mu     sync.Mutex // guards runner, allowlistCheck, watcherAuditHook, budgetLoc, tick, log, turnTimeout, maxWorkers, sem, aliveSem
 	runner CronRunner
 	// budgetLoc is the budget-day location (F-08) a
 	// budget-exceeded job waits for the reset in; nil means UTC.
@@ -2670,6 +2719,17 @@ type CronScheduler struct {
 	// at once, even across overlapping ticks. Created lazily
 	// by workerPool, under mu, at the then-current bound.
 	sem chan struct{}
+	// aliveSem is the live-work pool (F29): a slot is taken
+	// before a runner goroutine spawns and released only when
+	// that goroutine actually returns — not when runJob stops
+	// waiting at the turn deadline. A ctx-ignoring runner that
+	// outlives its timeout therefore keeps owning its slot, so
+	// repeated timeouts cannot accumulate live turns past the
+	// worker bound; a due job that finds no live slot is
+	// skipped with its schedule advanced instead of spawning
+	// past the bound. Same capacity as sem, created lazily by
+	// alivePool under mu.
+	aliveSem chan struct{}
 
 	claimMu sync.Mutex // guards inFlight
 	// inFlight is the per-chat claim (F-C2): chats whose tick
@@ -2870,13 +2930,36 @@ func (s *CronScheduler) workerPool() chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sem == nil {
-		n := s.maxWorkers
-		if n <= 0 {
-			n = cronMaxWorkers
-		}
-		s.sem = make(chan struct{}, n)
+		s.sem = make(chan struct{}, s.poolBoundLocked())
 	}
 	return s.sem
+}
+
+// poolBoundLocked is the worker/live-work bound: maxWorkers,
+// or cronMaxWorkers when unset. Caller holds mu.
+func (s *CronScheduler) poolBoundLocked() int {
+	if s.maxWorkers <= 0 {
+		return cronMaxWorkers
+	}
+	return s.maxWorkers
+}
+
+// alivePool returns the live-work pool (F29, see aliveSem),
+// created once at the worker pool's bound: when sem already
+// exists its capacity wins, so the two pools can never drift
+// apart if SetMaxWorkers is called after ticks started (the
+// live pool is not resized, exactly like sem).
+func (s *CronScheduler) alivePool() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aliveSem == nil {
+		n := s.poolBoundLocked()
+		if s.sem != nil {
+			n = cap(s.sem)
+		}
+		s.aliveSem = make(chan struct{}, n)
+	}
+	return s.aliveSem
 }
 
 // SetLogger replaces the scheduler's diagnostic logger. A nil
@@ -2995,9 +3078,7 @@ func (s *CronScheduler) StopJob(jobID string) bool {
 // at once — a change made while Run is running is honoured
 // from the next tick, not silently ignored until a restart.
 func (s *CronScheduler) Run(ctx context.Context) {
-	if err := s.ProcessDue(ctx, time.Now().UTC()); err != nil {
-		s.logf("initial scan: %v", err)
-	}
+	s.runTick(ctx, time.Now().UTC(), "initial scan")
 	for {
 		timer := time.NewTimer(s.tickInterval())
 		select {
@@ -3005,15 +3086,41 @@ func (s *CronScheduler) Run(ctx context.Context) {
 			timer.Stop()
 			return
 		case t := <-timer.C:
-			if err := s.ProcessDue(ctx, t.UTC()); err != nil {
-				s.logf("tick: %v", err)
-			}
+			s.runTick(ctx, t.UTC(), "tick")
 		case <-s.tickNotify:
 			// The interval changed: drop the pending tick
 			// and rebuild the timer at the new interval.
 		}
 		timer.Stop()
 	}
+}
+
+// runTick is one Run scan/tick with panic recovery (F29): the
+// per-chat goroutines and the runner recover their own panics,
+// but the dispatch path itself (bucket scan, claim) runs on
+// Run's goroutine — a panic there must log and let the next
+// tick retry, never take the daemon down with the scheduler.
+func (s *CronScheduler) runTick(ctx context.Context, now time.Time, label string) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logCronPanic(label, r)
+		}
+	}()
+	if err := s.ProcessDue(ctx, now); err != nil {
+		s.logf("%s: %v", label, err)
+	}
+}
+
+// logCronPanic logs a recovered scheduler panic with a capped,
+// secret-redacted stack — the same shape as the agent loop's
+// turn-panic log (internal/core), so a panic carrying a
+// credential in its value or frames never reaches the log raw.
+func (s *CronScheduler) logCronPanic(where string, r any) {
+	line := security.RedactSecrets(fmt.Sprintf("cron panic recovered (%s): %v\n%s", where, r, debug.Stack()))
+	if len(line) > 8*1024 {
+		line = strings.ToValidUTF8(line[:8*1024], "")
+	}
+	s.logf("%s", line)
 }
 
 // cronOutcome is the state update for one job after a tick
@@ -3030,6 +3137,10 @@ type cronOutcome struct {
 	// remove deletes the job instead of updating it (M-F4: a
 	// fired one-shot disappears whatever the outcome).
 	remove bool
+	// notRun marks a due job whose turn never started (F29
+	// live-work bound reached): a one-shot is then disabled
+	// and stays listed instead of being removed as if fired.
+	notRun bool
 	// watcherGen is the watcher generation the run started
 	// under (nil = not a watcher run): if the subject changed
 	// mid-run, applyOutcomes skips the stale outcome so it
@@ -3104,6 +3215,17 @@ func (s *CronScheduler) ProcessDue(ctx context.Context, now time.Time) error {
 		go func(b cronBucket) {
 			defer wg.Done()
 			defer s.releaseClaim(b.chatID)
+			// F29: a panic anywhere in one chat's tick work
+			// (classify, claim, outcome apply, an injected
+			// hook) must fail that chat's tick only, never
+			// crash the daemon. The claim and wg are released
+			// by the defers above, so the next tick retries
+			// the chat from its persisted state.
+			defer func() {
+				if r := recover(); r != nil {
+					s.logCronPanic(fmt.Sprintf("chat %d tick", b.chatID), r)
+				}
+			}()
 			if err := s.processChat(ctx, b, now, wallStart, sem, runner); err != nil {
 				s.logf("chat %d: %v", b.chatID, err)
 			}
@@ -3292,7 +3414,12 @@ func (s *CronScheduler) processChat(ctx context.Context, b cronBucket, now time.
 			}
 			oc := s.runJob(ctx, j, at, nextAfter, runner, b.chatID)
 			oc.watcherGen = watcherGenOf(j)
-			if j.OneShot {
+			if j.OneShot && oc.notRun {
+				// F29: never fired (live-work bound) — keep
+				// it listed and disabled, like an expired
+				// one-shot, instead of removing it as fired.
+				oc.disabled = true
+			} else if j.OneShot {
 				// M-F4: fired once — the job disappears
 				// whatever the outcome; no retry, no backoff.
 				oc.remove = true
@@ -3638,7 +3765,13 @@ func (s *CronScheduler) retryOutcomesAsFailures(ctx context.Context, b cronBucke
 // immediately. A runner that honours its context (the daemon's
 // runScheduledTurn does, through the agent) ends promptly on
 // cancellation, so no goroutine is left behind in the normal
-// case.
+// case. The goroutine that is left behind is not untracked
+// (F29): it keeps owning a live-work slot (aliveSem) until it
+// actually returns, so post-timeout work stays bounded by the
+// worker pool instead of accumulating, shutdown never waits on
+// it, and a panic in it — before or after the deadline — is
+// recovered into a failed outcome instead of crashing the
+// daemon.
 //
 // A deliberate stop is not a failure (F-C5): the run is
 // registered in the scheduler's live-turn table before the
@@ -3665,6 +3798,41 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 	// redirect a run.
 	runJob := *j
 	runJob.ChatID = chatID
+	// F29 live-work bound: take a live slot before spawning,
+	// released only when the runner goroutine actually
+	// returns (below) — a runner that ignores its context and
+	// outlives the deadline keeps owning the slot, so timed-out
+	// work cannot accumulate past the worker bound while the
+	// worker slot and per-chat claim move on. The take is
+	// non-blocking: queueing here would hold this chat's worker
+	// slot and claim behind a zombie and stall shutdown, so a
+	// due job that finds the bound reached is skipped instead —
+	// no failure strike (the job did nothing wrong), schedule
+	// advanced past this slot exactly as a run outcome would
+	// advance it, next slot fires once live work drains.
+	alive := s.alivePool()
+	select {
+	case alive <- struct{}{}:
+	default:
+		nextRun := nextAfter
+		if sched, serr := parseCronExpression(j.Expression); serr == nil {
+			if loc, lerr := j.jobLocation(); lerr == nil {
+				nextRun = sched.nextRunAfterOutcomeLoc(nextAfter, at, loc)
+			}
+		}
+		s.logf("chat %d: job %q skipped: earlier scheduled work is still running past its timeout (live-work bound %d reached); next run %s (UTC)",
+			chatID, j.ID, cap(alive), nextRun.Format(time.RFC3339))
+		return &cronOutcome{
+			jobID:      j.ID,
+			nextRun:    nextRun,
+			lastRun:    at,
+			lastRes:    fmt.Sprintf("skipped: scheduled turn did not run because earlier scheduled work is still running past its timeout (live-work bound reached); next run %s (UTC)", nextRun.Format(time.RFC3339)),
+			failures:   j.ConsecutiveFailures,
+			disabled:   false,
+			notRun:     true,
+			watcherGen: watcherGenOf(j),
+		}
+	}
 	timeout := s.turnTimeoutDuration()
 	turnCtx, cancel := context.WithTimeout(ctx, timeout)
 	s.registerRun(j.ID, chatID, cancel)
@@ -3682,10 +3850,29 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 	turnStart := time.Now()
 	resCh := make(chan runResult, 1)
 	go func() {
-		_, err := runner(turnCtx, runJob)
+		// F29: recover a runner panic into a failed outcome —
+		// whenever it lands, including after the deadline,
+		// when runJob has already recorded the timeout and
+		// this goroutine is the only thing left that can keep
+		// the panic from crashing the daemon. The live slot
+		// is released before the result is published, so the
+		// next job in this chat (or the next tick) never sees
+		// a spurious full bound from a runner that finished.
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					s.logCronPanic(fmt.Sprintf("chat %d job %q runner", chatID, j.ID), r)
+					err = fmt.Errorf("scheduled turn panicked: %v", r)
+				}
+			}()
+			_, err = runner(turnCtx, runJob)
+		}()
+		<-alive
 		resCh <- runResult{err: err}
 	}()
 	var runErr error
+	graceResult := false
 	select {
 	case res := <-resCh:
 		runErr = res.err
@@ -3699,14 +3886,30 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 		case res := <-resCh:
 			runErr = res.err
 		default:
-			// The wait ended at the deadline (or the parent
-			// ctx was cancelled). The runner goroutine is
-			// left to finish on its own; its late result is
-			// discarded (the buffered channel lets it exit
-			// without a reader).
+			// Fall back to the cancellation cause when no result
+			// was immediately available. Except for the bounded
+			// shutdown handoff below, late results are discarded.
 			runErr = ctx.Err()
 			if runErr == nil {
 				runErr = turnCtx.Err()
+			}
+			// Parent cancellation is observable before runner returns
+			// and sends to resCh. Preserve a genuine terminal result
+			// arriving during a short shutdown handoff, even if the
+			// initial nonblocking receive lost the scheduling race.
+			// No extra lifetime for a hard deadline or an owner stop.
+			if ctx.Err() == context.Canceled && turnCtx.Err() == context.Canceled && !s.wasStopped(j.ID) {
+				timer := time.NewTimer(cronShutdownResultGrace)
+				select {
+				case res := <-resCh:
+					runErr = res.err
+					graceResult = true
+				case <-timer.C:
+					// No result was published within the grace: retain
+					// the shutdown outcome, never invent success or
+					// wait indefinitely for a noncooperative runner.
+				}
+				timer.Stop()
 			}
 		}
 	}
@@ -3770,6 +3973,21 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 			nextRun:    outcomeNextRun,
 			lastRun:    at,
 			lastRes:    lastRes,
+			failures:   j.ConsecutiveFailures,
+			disabled:   false,
+			watcherGen: watcherGenOf(j),
+		}
+	}
+	// A genuine error published inside the shutdown grace is
+	// preserved in the wording but earns no failure strike:
+	// shutdown raced its publication, so it is not counted
+	// against the job (success in grace is already kept as ok).
+	if graceResult && runErr != nil {
+		return &cronOutcome{
+			jobID:      j.ID,
+			nextRun:    outcomeNextRun,
+			lastRun:    at,
+			lastRes:    fmt.Sprintf("shutdown: scheduled turn interrupted by daemon shutdown (error: %v)", runErr),
 			failures:   j.ConsecutiveFailures,
 			disabled:   false,
 			watcherGen: watcherGenOf(j),

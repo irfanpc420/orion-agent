@@ -2,9 +2,13 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +17,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/security"
 )
 
 // ToolJournal is a durable per-update record of completed tool
@@ -100,6 +107,7 @@ type toolJournalRecord struct {
 	// Records written before this field existed replay as
 	// not-failed (24h retention bounds the window).
 	Failed     bool      `json:"failed,omitempty"`
+	Pending    bool      `json:"pending,omitempty"`
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
@@ -175,6 +183,32 @@ func readJournalFile(path string) ([]byte, error) {
 	return data, nil
 }
 
+// refuseSymlinkJournalDir refuses a symlinked or non-directory
+// journal dir (jrndir1305): MkdirAll no-ops on a planted symlink
+// at <DataDir>/tool-journal, so load imported replay records
+// from the link target, Record appended there, and prune
+// deleted *.jsonl files there. Only the final component is
+// Lstat'ed, so symlinked ancestors keep working; an absent dir
+// is not an error (callers keep their create-it semantics).
+func refuseSymlinkJournalDir(dir string) error {
+	// trailclean1312: Clean first — Lstat("link/") and
+	// Lstat("link/.") report the target directory, so a
+	// trailing-slash/dot spelling skipped the refusal; the
+	// helper must not depend on caller spelling.
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("core: tool journal dir %q is not a directory (symlink or other); refusing journal outside it", dir)
+	}
+	return nil
+}
+
 // NewToolJournal opens (or creates) the journal under dir,
 // loading any records already on disk — a restarted daemon
 // replays run-1 records from a killed turn — and pruning files
@@ -184,8 +218,18 @@ func NewToolJournal(dir string) (*ToolJournal, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("core: tool journal directory must not be empty")
 	}
+	// jrndir1305: refuse before MkdirAll (which no-ops on a
+	// planted symlink) and re-check after (the dir may have
+	// appeared since the first check). Refusal is the existing
+	// failure mode: caller runs without a journal.
+	if err := refuseSymlinkJournalDir(dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("core: tool journal: create %s: %w", dir, err)
+	}
+	if err := refuseSymlinkJournalDir(dir); err != nil {
+		return nil, err
 	}
 	j := &ToolJournal{dir: dir, byUpdate: map[int64][]toolJournalRecord{}}
 	if err := j.load(); err != nil {
@@ -294,6 +338,12 @@ func (j *ToolJournal) load() error {
 // called at open and lazily from Record. Errors are ignored:
 // pruning is housekeeping, never load-bearing.
 func (j *ToolJournal) prune(now time.Time) {
+	// jrndir1305: prune deletes files, so a journal dir swapped
+	// for a symlink after construction must delete nothing in
+	// the link target.
+	if err := refuseSymlinkJournalDir(j.dir); err != nil {
+		return
+	}
 	cutoff := now.Add(-journalRetention)
 	entries, err := os.ReadDir(j.dir)
 	if err != nil {
@@ -338,17 +388,251 @@ func (j *ToolJournal) Lookup(updateID int64, tool, canonicalArgs string, occurre
 func (j *ToolJournal) LookupTask(id TaskIdentity, tool, canonicalArgs string, occurrence int) (string, bool, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	for _, rec := range j.byUpdate[id.UpdateID] {
-		if rec.ToolName != tool || rec.Arguments != canonicalArgs || rec.Occurrence != occurrence {
-			continue
-		}
-		if id.Valid() && rec.Surface != "" &&
-			!id.SameTask(TaskIdentity{Surface: rec.Surface, ChatID: rec.ChatID, UpdateID: rec.UpdateID}) {
-			continue
-		}
-		return rec.Result, rec.Failed, true
+	return j.lookupTaskLocked(id, tool, canonicalArgs, occurrence)
+}
+
+const unknownBrowserEffect = "Browser effect outcome unknown after interruption. Do not repeat or continue mutating this browser task. Observe the current page with snapshot/verify, report uncertainty and wait for a new owner-authorized task."
+
+func journalRecordMatchesTask(id TaskIdentity, rec toolJournalRecord) bool {
+	return !id.Valid() || rec.Surface == "" || id.SameTask(TaskIdentity{Surface: rec.Surface, ChatID: rec.ChatID, UpdateID: rec.UpdateID})
+}
+
+func (j *ToolJournal) lookupTaskLocked(id TaskIdentity, tool, canonicalArgs string, occurrence int) (string, bool, bool) {
+	rec, ok := j.lookupRecordLocked(id, tool, canonicalArgs, occurrence)
+	if !ok {
+		return "", false, false
 	}
-	return "", false, false
+	if rec.Pending {
+		return unknownBrowserEffect, true, true
+	}
+	return rec.Result, rec.Failed, true
+}
+
+// journalArgsHash1350 is the stored form of a record's
+// arguments (union1350, forkjournal1339 Vega residual):
+// lookup needs equality only, so the journal persists a
+// SHA-256 of the canonical arguments instead of the verbatim
+// text — a login code, password or token in tool arguments
+// never lands on disk in either the pending intent or the
+// completion record. Records written before this change hold
+// verbatim arguments and still match inside the 24h retention
+// window.
+func journalArgsHash1350(canonicalArgs string) string {
+	sum := sha256.Sum256([]byte(canonicalArgs))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func journalArgsMatch1350(stored, canonicalArgs string) bool {
+	return stored == canonicalArgs || stored == journalArgsHash1350(canonicalArgs)
+}
+
+// journalRedactResult1350 scrubs a result before persist
+// (union1350): known secret shapes via security.RedactSecrets
+// for every tool, plus — for browser mutations and for
+// sensitive-named argument fields on any tool, plus the
+// typed-content fields of a browser type/enter_code call —
+// echoed in the result (an enter_code/type result must not
+// re-persist the code/text it just entered). echo1353: every
+// string argument value len>=8, any key, nested, is also
+// scrubbed when echoed — a secret under an innocuous key
+// (q/query/text/url) must not persist via the echo. Short
+// echoes (<8) stay. echo1353 neighbour (Vega FIX-NEEDED
+// 1df3d7ec): the browser click label (text on action=click,
+// incl. chain steps), a validated expect_origin (scheme://
+// host[:port] only — an origin-shaped value carrying a
+// path/query canary is NOT exempt) and the action name stay,
+// so a completed mutation still replays its real outcome
+// (label/origin fidelity, Vega scope acceptance 2).
+// Tradeoff stated: a secret deliberately placed as a click
+// label would persist if echoed — the label is visible page
+// text by construction, and sensitive/typed fields are
+// never exempt. Unknown-shape
+// secrets present only in the result (not echoed from args)
+// remain out of scope; sensitive values <4 chars are an
+// accepted residual. Replay returns the redacted text; the
+// first run's model already saw the original.
+func journalRedactResult1350(tool, canonicalArgs, result string) string {
+	result = security.RedactSecrets(result)
+	var parsed any
+	if json.Unmarshal([]byte(canonicalArgs), &parsed) != nil {
+		return result
+	}
+	isBrowser := permissions.NormalizeToolName(tool) == "browser"
+	typedContent := false
+	if isBrowser {
+		if m, ok := parsed.(map[string]any); ok {
+			switch m["action"] {
+			case "type", "enter_code":
+				typedContent = true
+			}
+		}
+	}
+	var values []string
+	mustScrub := map[string]bool{}
+	exempt := map[string]bool{}
+	plain := map[string]bool{}
+	// action is the enclosing browser action map's action, for
+	// its direct string fields only (chain steps carry their
+	// own); deeper nesting resets it via the slice/map cases.
+	var walk func(key string, v any, action string)
+	walk = func(key string, v any, action string) {
+		switch t := v.(type) {
+		case string:
+			k := strings.ToLower(key)
+			must := len(t) >= 4 && (journalSensitiveKey1350(key) || (typedContent && (k == "text" || k == "value" || k == "code")))
+			if must {
+				mustScrub[t] = true
+			}
+			if isBrowser && action != "" && (k == "action" ||
+				(k == "expect_origin" && journalValidOrigin1353(t)) ||
+				(action == "click" && k == "text")) {
+				exempt[t] = true
+			} else if len(t) >= 8 {
+				// Same value also under a plain key: not exempt.
+				plain[t] = true
+			}
+			if len(t) >= 8 || must {
+				values = append(values, t)
+			}
+		case map[string]any:
+			own := ""
+			if isBrowser {
+				if a, ok := t["action"].(string); ok {
+					own = a
+				}
+			}
+			for k, sub := range t {
+				walk(k, sub, own)
+			}
+		case []any:
+			for _, sub := range t {
+				walk(key, sub, "")
+			}
+		}
+	}
+	walk("", parsed, "")
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, v := range values {
+		if exempt[v] && !plain[v] && !mustScrub[v] {
+			continue
+		}
+		result = strings.ReplaceAll(result, v, "[redacted]")
+	}
+	return result
+}
+
+// journalValidOrigin1353 reports whether v is exactly an
+// http(s) origin (scheme://host[:port], optional trailing
+// slash) — no userinfo, path, query or fragment a canary
+// could hide in. Only such expect_origin values are exempt
+// from the echo1353 len>=8 scrub.
+func journalValidOrigin1353(v string) bool {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	origin := u.Scheme + "://" + u.Host
+	return v == origin || v == origin+"/"
+}
+
+func journalSensitiveKey1350(key string) bool {
+	k := strings.ToLower(key)
+	for _, frag := range []string{"code", "password", "passwd", "secret", "token", "otp", "pin", "credential", "api_key", "apikey", "auth"} {
+		if strings.Contains(k, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+func (j *ToolJournal) lookupRecordLocked(id TaskIdentity, tool, canonicalArgs string, occurrence int) (toolJournalRecord, bool) {
+	var pending toolJournalRecord
+	found := false
+	for _, rec := range j.byUpdate[id.UpdateID] {
+		if rec.ToolName != tool || !journalArgsMatch1350(rec.Arguments, canonicalArgs) || rec.Occurrence != occurrence || !journalRecordMatchesTask(id, rec) {
+			continue
+		}
+		if rec.Pending {
+			pending, found = rec, true
+			continue
+		}
+		// Completion supersedes pending; preserve legacy first completion.
+		return rec, true
+	}
+	return pending, found
+}
+
+// BeginBrowserEffect records a dispatch intent before any browser
+// mutation. The single daemon's journal lock makes the lookup/append
+// atomic with respect to concurrent calls. Reload this update strictly:
+// the advisory startup loader may skip corrupted or over-limit files,
+// but uncertainty must not permit dispatch of an external effect.
+func (j *ToolJournal) BeginBrowserEffect(id TaskIdentity, tool, canonicalArgs string, occurrence int) (result string, failed, replayed bool, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	path := filepath.Join(j.dir, strconv.FormatInt(id.UpdateID, 10)+".jsonl")
+	data, err := readJournalFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return "", false, false, err
+	}
+	if err == nil {
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			return "", false, false, fmt.Errorf("core: browser dispatch journal has an incomplete record")
+		}
+		var records []toolJournalRecord
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var rec toolJournalRecord
+			if json.Unmarshal([]byte(line), &rec) != nil || rec.UpdateID != id.UpdateID || rec.ToolName == "" {
+				return "", false, false, fmt.Errorf("core: browser dispatch journal contains invalid record")
+			}
+			records = append(records, rec)
+		}
+		j.byUpdate[id.UpdateID] = records
+	}
+	if result, failed, replayed := j.lookupTaskLocked(id, tool, canonicalArgs, occurrence); replayed {
+		return result, failed, true, nil
+	}
+	// One uncertain mutation makes all further mutations in this task
+	// unsafe, even when a retry changes arguments or occurrence. Read-
+	// only observations remain available for reconciliation.
+	for _, rec := range j.byUpdate[id.UpdateID] {
+		if !rec.Pending || rec.ToolName != tool || !journalRecordMatchesTask(id, rec) {
+			continue
+		}
+		r, ok := j.lookupRecordLocked(id, rec.ToolName, rec.Arguments, rec.Occurrence)
+		if ok && r.Pending {
+			return unknownBrowserEffect, true, true, nil
+		}
+	}
+	// union1350: hashed arguments — the pending intent is
+	// written pre-dispatch, so verbatim args would persist a
+	// code/password even if the process dies before the result.
+	rec := toolJournalRecord{UpdateID: id.UpdateID, Occurrence: occurrence, ToolName: tool, Arguments: journalArgsHash1350(canonicalArgs), Pending: true, Failed: true, Result: unknownBrowserEffect, RecordedAt: time.Now()}
+	if id.Valid() {
+		rec.Surface, rec.ChatID, rec.SenderID = id.Surface, id.ChatID, id.SenderID
+	}
+	if err := j.appendRecordLocked(rec); err != nil {
+		return "", false, false, err
+	}
+	// Sync the directory entry too, before the first dispatch. This is
+	// required when the update journal was newly created.
+	d, err := os.Open(j.dir)
+	if err != nil {
+		return "", false, false, err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return "", false, false, syncErr
+	}
+	if closeErr != nil {
+		return "", false, false, closeErr
+	}
+	return "", false, false, nil
 }
 
 // Record durably appends one completed tool call to update id's
@@ -365,24 +649,40 @@ func (j *ToolJournal) Record(updateID int64, tool, canonicalArgs, result string,
 // legacy Record always did.
 func (j *ToolJournal) RecordTask(id TaskIdentity, tool, canonicalArgs, result string, occurrence int, failed bool) error {
 	updateID := id.UpdateID
+	// union1350: hashed arguments + redacted result (see
+	// journalArgsHash1350 / journalRedactResult1350).
 	rec := toolJournalRecord{
 		UpdateID:   updateID,
 		Occurrence: occurrence,
 		ToolName:   tool,
-		Arguments:  canonicalArgs,
-		Result:     result,
+		Arguments:  journalArgsHash1350(canonicalArgs),
+		Result:     journalRedactResult1350(tool, canonicalArgs, result),
 		Failed:     failed,
 		RecordedAt: time.Now(),
 	}
 	if id.Valid() {
 		rec.Surface, rec.ChatID, rec.SenderID = id.Surface, id.ChatID, id.SenderID
 	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.appendRecordLocked(rec)
+}
+
+func (j *ToolJournal) appendRecordLocked(rec toolJournalRecord) error {
+	updateID := rec.UpdateID
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("core: tool journal: encode record: %w", err)
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	// jrndir1305 saver leg, union forkjournal1339: guard lives in
+	// appendRecordLocked (callers RecordTask/BeginBrowserEffect hold
+	// j.mu) so a dir swapped for a symlink redirects neither a
+	// completion nor a browser-effect intent append (or the prune
+	// below) into the link target. RecordTask stays fail-open at
+	// its caller; BeginBrowserEffect fails closed on this error.
+	if err := refuseSymlinkJournalDir(j.dir); err != nil {
+		return err
+	}
 	if time.Since(j.lastPrune) > journalPruneInterval {
 		j.prune(time.Now())
 		j.lastPrune = time.Now()
@@ -436,24 +736,127 @@ func (j *ToolJournal) Dir() string { return j.dir }
 // arguments key on their trimmed raw text — parseToolArguments
 // rejects those before the journal is ever consulted, so the
 // fallback is unreachable in production, only defensive.
+//
+// F32: numbers decode with UseNumber and normalise exactly
+// (canonicalJSONNumberF32), never through float64 —
+// 9007199254740992 and 9007199254740993 are distinct calls
+// and must not replay or repeat-match each other, while
+// spellings of one value (1, 1.0, 10e-1) stay one call. Only
+// a single complete JSON value canonicalises; trailing data
+// keys on the raw text, never as the first value alone. This
+// is the one canonicaliser behind the journal key
+// (agent_tools.go journalArg), the toolbudget fail/dedup keys
+// and the semantic-field keys (repeat1182.go), so every
+// comparison agrees.
 func CanonicalToolArguments(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "{}"
 	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
+		return trimmed
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return trimmed
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
 		return trimmed
 	}
-	b, err := json.Marshal(m)
+	b, err := json.Marshal(normalizeJSONNumbersF32(m))
 	if err != nil {
 		return trimmed
 	}
 	return string(b)
+}
+
+// normalizeJSONNumbersF32 rewrites every json.Number in a
+// decoded value to its exact canonical literal, recursively.
+func normalizeJSONNumbersF32(v any) any {
+	switch t := v.(type) {
+	case json.Number:
+		return json.RawMessage(canonicalJSONNumberF32(string(t)))
+	case map[string]any:
+		for k, sub := range t {
+			t[k] = normalizeJSONNumbersF32(sub)
+		}
+		return t
+	case []any:
+		for i, sub := range t {
+			t[i] = normalizeJSONNumbersF32(sub)
+		}
+		return t
+	default:
+		return v
+	}
+}
+
+// canonicalJSONNumberF32 returns the exact canonical literal
+// for one JSON number: the value is digits × 10^exp with
+// leading/trailing zeros stripped, emitted in plain decimal
+// when short and in scientific form otherwise. The emission
+// is a deterministic function of the exact value, so equal
+// values (1, 1.0, 1e0, -0, 0) share one literal and distinct
+// values never collide — at any magnitude, with output length
+// bounded by the input length (1e1000000 stays scientific, it
+// does not expand). The exponent is a big.Int: a literal like
+// 1e99999999999999999999 must stay distinct from its neighbour
+// and equal to 10e99999999999999999998.
+func canonicalJSONNumberF32(lit string) string {
+	s := lit
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg, s = true, s[1:]
+	}
+	exp := new(big.Int)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		if _, ok := exp.SetString(s[i+1:], 10); !ok {
+			return lit // unreachable: decoder validated the literal
+		}
+		s = s[:i]
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return "0"
+	}
+	// value = digits × 10^exp, with the fraction folded in.
+	exp.Sub(exp, big.NewInt(int64(len(fracPart))))
+	trimmed := strings.TrimRight(digits, "0")
+	exp.Add(exp, big.NewInt(int64(len(digits)-len(trimmed))))
+	digits = trimmed
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	// pos = digits before the decimal point in plain form.
+	if exp.IsInt64() {
+		if e := exp.Int64(); e >= -int64(len(digits))-6 && e <= 64 {
+			pos := len(digits) + int(e)
+			switch {
+			case e >= 0:
+				return sign + digits + strings.Repeat("0", int(e))
+			case pos > 0:
+				return sign + digits[:pos] + "." + digits[pos:]
+			default:
+				return sign + "0." + strings.Repeat("0", -pos) + digits
+			}
+		}
+	}
+	// Scientific: d[.ddd]e<pos-1>, exact at any magnitude.
+	sciExp := new(big.Int).Add(exp, big.NewInt(int64(len(digits)-1)))
+	mant := digits[:1]
+	if len(digits) > 1 {
+		mant += "." + digits[1:]
+	}
+	return sign + mant + "e" + sciExp.String()
 }
 
 // updateIDKey is the context key for the Telegram update id of

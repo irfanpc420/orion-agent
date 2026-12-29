@@ -65,7 +65,7 @@ func TestChatTranscriptWiredAndMigratesLegacyHistory(t *testing.T) {
 	}
 	for i, r := range recs {
 		if !r.Migrated || r.Message == nil || r.Message.Content != seeded[i].Content {
-			t.Fatalf("record %d: migrated=%v content=%q, want migrated seed %q", i, r.Migrated, r.Message, seeded[i].Content)
+			t.Fatalf("record %d: migrated=%v content=%v, want migrated seed %q", i, r.Migrated, r.Message, seeded[i].Content)
 		}
 		if r.Timestamp.IsZero() {
 			t.Fatalf("record %d has no timestamp", i)
@@ -319,8 +319,12 @@ func TestManualCompressResetsBreakerAndRecordsSummary(t *testing.T) {
 	ctx := context.Background()
 	a.wireGlobalTranscript()
 
-	// 170 short messages: count pressure 170/200 = 85%, over the
+	// 170 messages: count pressure 170/200 = 85%, over the
 	// 80% auto-compact trigger, so every turn tries to compact.
+	// Each turn is padded so the token leg also clears the
+	// warning band: short turns alone are count-only pressure
+	// (sideburn1200), which deliberately skips the summariser
+	// and never trips the breaker this test exercises.
 	// The turns are varied (project plan / build), not one
 	// repeated phrase: the manual /compress preservation check
 	// (F-A7-P2-4) requires the summary to share >= 3 distinct
@@ -330,7 +334,7 @@ func TestManualCompressResetsBreakerAndRecordsSummary(t *testing.T) {
 		if i%2 == 1 {
 			role = "assistant"
 		}
-		if err := a.Memory.AddMessage(model.Message{Role: role, Content: compressFixtureMessages[i%len(compressFixtureMessages)]}); err != nil {
+		if err := a.Memory.AddMessage(model.Message{Role: role, Content: compressFixtureMessages[i%len(compressFixtureMessages)] + strings.Repeat(" project plan build detail", 40)}); err != nil {
 			t.Fatalf("seed AddMessage %d: %v", i, err)
 		}
 	}
@@ -374,6 +378,61 @@ func TestManualCompressResetsBreakerAndRecordsSummary(t *testing.T) {
 		t.Fatalf("transcript summaries=%v, want the one manual-compress summary", summaries)
 	}
 	// The manual summary also reached the fact, as before.
+	fact, found, err := a.Memory.GetFact("conversation-summary")
+	if err != nil || !found || !strings.Contains(fact.Value, "project plan") {
+		t.Fatalf("summary fact: found=%v value=%q err=%v", found, fact.Value, err)
+	}
+}
+
+// TestManualCompressBypassesCountOnlySkip1214 pins the sideburn1200
+// remainder (Vega FIX-NEEDED): count-only pressure (170 short turns:
+// count leg 85%, token leg far below the warning band) makes
+// AUTO-compaction skip the summariser by design — no failure, no
+// breaker trip — but an explicit manual /compress is an operator
+// action and must still summarise. The manual path
+// (compressWithOn) never consults history pressure; this test fails
+// if a future change routes manual compress through the count-only
+// skip, and equally if the auto skip is weakened to make the old
+// breaker fixture pass.
+func TestManualCompressBypassesCountOnlySkip1214(t *testing.T) {
+	a := testApp(t)
+	defer a.Close()
+	ctx := context.Background()
+	for i := 0; i < 170; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		if err := a.Memory.AddMessage(model.Message{Role: role, Content: compressFixtureMessages[i%len(compressFixtureMessages)]}); err != nil {
+			t.Fatalf("seed AddMessage %d: %v", i, err)
+		}
+	}
+	autoCalls := 0
+	a.Agent.SetCompactionSummariser(func(ctx context.Context, old []model.Message) (string, error) {
+		autoCalls++
+		return "", errors.New("boom: summariser unavailable")
+	})
+	if _, err := a.Agent.Run(ctx, "trigger compaction"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if autoCalls != 0 {
+		t.Fatalf("auto summariser called %d times on count-only pressure, want 0 (sideburn1200 skip)", autoCalls)
+	}
+	if st := a.Agent.CompactionStatus(); st.Tripped || st.ConsecutiveFailures != 0 || st.NeedsCompact {
+		t.Fatalf("count-only skip state: tripped=%v failures=%d needsCompact=%v, want false/0/false", st.Tripped, st.ConsecutiveFailures, st.NeedsCompact)
+	}
+	prov := &compressScriptProvider{usage: model.Usage{}}
+	a.Provider = prov
+	before, after, summaryLen, err := a.Compress(ctx, 10)
+	if err != nil {
+		t.Fatalf("manual Compress under count-only pressure: %v", err)
+	}
+	if before <= 170 || after != 10 || summaryLen == 0 {
+		t.Fatalf("manual Compress: before=%d after=%d summaryLen=%d, want >170/10/>0", before, after, summaryLen)
+	}
+	if prov.calls.Load() == 0 {
+		t.Fatal("manual /compress never called the summariser provider under count-only pressure")
+	}
 	fact, found, err := a.Memory.GetFact("conversation-summary")
 	if err != nil || !found || !strings.Contains(fact.Value, "project plan") {
 		t.Fatalf("summary fact: found=%v value=%q err=%v", found, fact.Value, err)

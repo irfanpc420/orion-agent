@@ -45,9 +45,11 @@
 //	path, err := backup.Snapshot(cfg.DataDir, backup.DefaultDir(cfg.DataDir))
 //	// + backup.Prune(dir, backup.DefaultKeep) for rotation.
 //
-// The snapshot format is versioned (manifest version 1); a
-// future format bumps the version and Restore refuses files it
-// does not understand rather than guessing.
+// The snapshot format is versioned: Snapshot writes version 2
+// (payload under data/, manifest.json metadata at the snapshot
+// root — F05, so a user manifest.json cannot collide with the
+// metadata); Restore also reads legacy version 1 (payload at the
+// root) and refuses versions it does not understand.
 package backup
 
 import (
@@ -70,9 +72,23 @@ import (
 // DefaultKeep is how many snapshots rotation keeps.
 const DefaultKeep = 7
 
-// manifestVersion is the only manifest version this code reads or
-// writes.
+// manifestVersion is the legacy v1 format: payload files at the
+// snapshot root, manifest.json beside them — a user file named
+// manifest.json at the data root collided with the metadata
+// (F05). manifestVersionV2 separates them: payload under data/,
+// metadata at the snapshot root. Snapshot writes v2 only;
+// Restore/List read both, so old snapshots stay restorable.
 const manifestVersion = 1
+const manifestVersionV2 = 2
+
+// payloadDirName is the v2 payload directory inside a snapshot.
+const payloadDirName = "data"
+
+// supportedManifestVersion reports whether Restore/List can read
+// a manifest of this version.
+func supportedManifestVersion(v int) bool {
+	return v == manifestVersion || v == manifestVersionV2
+}
 
 // manifestFileName is the manifest's file name inside a snapshot.
 const manifestFileName = "manifest.json"
@@ -271,6 +287,32 @@ type SnapshotInfo struct {
 	TotalSize int64
 }
 
+// refuseSymlinkBackupDir refuses dir when its final component
+// exists as a symlink or a non-directory (bkpsnap1306). Absent
+// is fine — the caller creates it. Ancestor symlinks are not
+// inspected: only the named backup dir itself must be plain.
+func refuseSymlinkBackupDir(dir string) error {
+	// trailclean1312: Clean first — Lstat("link/") and
+	// Lstat("link/.") report the target directory, so a
+	// trailing-slash/dot spelling skipped the refusal; the
+	// helper must not depend on caller spelling.
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("backup: stat backup dir %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("backup: backup dir %q is a symlink; refusing to snapshot through it (replace it with a real directory)", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("backup: backup dir %q is not a directory; refusing to snapshot into it", dir)
+	}
+	return nil
+}
+
 // Snapshot copies dataDir into a new timestamped snapshot under
 // backupDir and returns the snapshot's path. backupDir is created
 // when missing. The snapshot name embeds the creation time plus
@@ -361,14 +403,56 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("backup: data dir %q is not a directory", srcAbs)
 	}
-	var randBytes [2]byte
-	if _, err := rand.Read(randBytes[:]); err != nil {
-		return "", fmt.Errorf("backup: random snapshot suffix: %w", err)
+	// Dir-leg containment (bkpsnap1306, saver class rounds
+	// 1267–1305): a planted symlink at backupDir made the old
+	// MkdirAll(dst) a no-op through the link and copied the
+	// whole data dir into the link target. Refuse a symlinked
+	// or non-directory FINAL component of backupDir, before
+	// and after MkdirAll; symlinked ancestors stay allowed
+	// (operator home, macOS /var). A legit symlinked
+	// .orion-backups is now refused — behaviour change flagged
+	// for Vega/Atlas. TOCTOU residual (swap between the
+	// post-check and the copy) is the same class as 1300–1305.
+	if err := refuseSymlinkBackupDir(dstRootAbs); err != nil {
+		return "", err
 	}
-	name := fmt.Sprintf("orion-%s-%s", time.Now().Format("20060102-150405"), hex.EncodeToString(randBytes[:]))
-	dst := filepath.Join(dstRootAbs, name)
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := os.MkdirAll(dstRootAbs, 0o700); err != nil {
+		return "", fmt.Errorf("backup: create backup dir: %w", err)
+	}
+	if err := refuseSymlinkBackupDir(dstRootAbs); err != nil {
+		return "", err
+	}
+	// Create the snapshot dir exclusively: the name is a
+	// timestamp plus a 16-bit random suffix, so a pre-planted
+	// entry at a predicted name is feasible. MkdirAll would
+	// follow a planted symlink (and a later RemoveAll(dst) on
+	// copy failure would delete through it); a pre-existing
+	// real dir could carry planted symlink subdirs for the
+	// walk to write through. Exclusive Mkdir + fresh-suffix
+	// retry means dst is always a fresh, empty, plain dir
+	// this call created.
+	var dst string
+	for attempt := 0; ; attempt++ {
+		var randBytes [2]byte
+		if _, err := rand.Read(randBytes[:]); err != nil {
+			return "", fmt.Errorf("backup: random snapshot suffix: %w", err)
+		}
+		name := fmt.Sprintf("orion-%s-%s", time.Now().Format("20060102-150405"), hex.EncodeToString(randBytes[:]))
+		dst = filepath.Join(dstRootAbs, name)
+		err := os.Mkdir(dst, 0o700)
+		if err == nil {
+			break
+		}
+		if os.IsExist(err) && attempt < 32 {
+			continue
+		}
 		return "", fmt.Errorf("backup: create snapshot dir: %w", err)
+	}
+	// v2 payload root (F05): create data/ even for an empty data
+	// dir so Restore never sees a v2 snapshot without it.
+	if err := os.Mkdir(filepath.Join(dst, payloadDirName), 0o700); err != nil {
+		_ = os.RemoveAll(dst)
+		return "", fmt.Errorf("backup: create snapshot payload dir: %w", err)
 	}
 	// Pending-cards pair (locks contract r58 §2): both or
 	// neither. Decide before the walk — exactly one of cards /
@@ -385,7 +469,7 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 	skipPendingPair := regularPresent(pendingCardsFileName) != regularPresent(pendingCardsKeyFileName)
 	// A snapshot that fails part-way is removed, never left
 	// half-populated for Restore to trip over.
-	man := manifest{Version: manifestVersion, CreatedAt: time.Now(), Source: srcAbs, Quiesced: false, Consistency: liveSnapshotNote}
+	man := manifest{Version: manifestVersionV2, CreatedAt: time.Now(), Source: srcAbs, Quiesced: false, Consistency: liveSnapshotNote}
 	walkErr := filepath.WalkDir(srcAbs, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -408,7 +492,7 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 			return nil
 		}
 		if d.IsDir() {
-			if err := os.MkdirAll(filepath.Join(dst, rel), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(dst, payloadDirName, rel), 0o700); err != nil {
 				return fmt.Errorf("backup: create dir %q: %w", rel, err)
 			}
 			return nil
@@ -437,7 +521,7 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 		if err != nil {
 			return err
 		}
-		sum, err := copyFileHashed(path, filepath.Join(dst, rel), fi.Mode())
+		sum, err := copyFileHashed(path, filepath.Join(dst, payloadDirName, rel), fi.Mode())
 		if err != nil {
 			return err
 		}
@@ -592,6 +676,57 @@ func restoreDstAliases(dataResolved, relSlash string) bool {
 	return filepath.ToSlash(rel) != relSlash
 }
 
+// refuseSymlinkRootDir refuses dir when its final component
+// exists as a symlink or a non-directory (bkprestore1307).
+// Ancestor symlinks are not inspected: only the named root
+// itself must be plain (operator home, macOS /var stay legal).
+// absentOK permits a not-yet-existing root the caller creates
+// (Restore's data dir) or treats as empty (List).
+func refuseSymlinkRootDir(dir, what string, absentOK bool) error {
+	// trailclean1312: Clean first — Lstat("link/") and
+	// Lstat("link/.") report the target directory, so a
+	// trailing-slash/dot spelling (List/Prune take the
+	// operator spelling raw) skipped the refusal.
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if absentOK && os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("backup: stat %s %q: %w", what, dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("backup: %s %q is a symlink; refusing to use it through the link (replace it with a real directory)", what, dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("backup: %s %q is not a directory; refusing to use it", what, dir)
+	}
+	return nil
+}
+
+// snapshotSrcAliases is restoreDstAliases' mirror on the read
+// side (bkprestore1307): it reports whether reading relSlash
+// under the resolved snapshot dir would land somewhere other
+// than its lexical location — a symlinked intermediate dir
+// inside the snapshot (sub -> /elsewhere) pulling an outside
+// file in under a crafter-controlled manifest hash.
+// openRegularRead's O_NOFOLLOW binds only the leaf. Snapshot
+// never emits entries under a symlinked dir (its walk skips
+// symlinks), so no legitimate snapshot needs read-through.
+// Resolution failure also reports true (fail closed).
+func snapshotSrcAliases(snapResolved, relSlash string) bool {
+	src := filepath.Join(snapResolved, filepath.FromSlash(relSlash))
+	parentResolved, err := resolveExistingPrefix(filepath.Dir(src))
+	if err != nil {
+		return true
+	}
+	rel, err := filepath.Rel(snapResolved, filepath.Join(parentResolved, filepath.Base(src)))
+	if err != nil {
+		return true
+	}
+	return filepath.ToSlash(rel) != relSlash
+}
+
 // Restore copies a snapshot back into dataDir. Every file's hash
 // is verified against the manifest BEFORE anything is written,
 // so a corrupt snapshot is refused whole instead of restoring
@@ -618,6 +753,25 @@ func Restore(snapshotPath, dataDir string) error {
 	if err != nil {
 		return fmt.Errorf("backup: resolve snapshot path: %w", err)
 	}
+	// Root-leg containment (bkprestore1307): a planted symlink
+	// at snapshotPath was read through for manifest + files,
+	// and one at dataDir was written through (MkdirAll no-ops,
+	// restoreDstAliases resolves through the link). Refuse a
+	// symlinked/non-dir final component of either root before
+	// reading or writing anything; ancestors stay allowed.
+	if err := refuseSymlinkRootDir(snapAbs, "snapshot dir", false); err != nil {
+		return err
+	}
+	dataAbs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("backup: resolve data dir: %w", err)
+	}
+	if err := refuseSymlinkRootDir(dataAbs, "data dir", true); err != nil {
+		return err
+	}
+	if _, err := resolveExistingPrefix(snapAbs); err != nil {
+		return fmt.Errorf("backup: resolve snapshot dir %q: %w", snapAbs, err)
+	}
 	manData, err := readManifest(filepath.Join(snapAbs, manifestFileName))
 	if err != nil {
 		return fmt.Errorf("backup: read manifest in %q: %w", snapAbs, err)
@@ -626,8 +780,22 @@ func Restore(snapshotPath, dataDir string) error {
 	if err := json.Unmarshal(manData, &man); err != nil {
 		return fmt.Errorf("backup: corrupt manifest in %q: %w", snapAbs, err)
 	}
-	if man.Version != manifestVersion {
-		return fmt.Errorf("backup: unsupported manifest version %d in %q (want %d)", man.Version, snapAbs, manifestVersion)
+	if !supportedManifestVersion(man.Version) {
+		return fmt.Errorf("backup: unsupported manifest version %d in %q (want %d or %d)", man.Version, snapAbs, manifestVersion, manifestVersionV2)
+	}
+	// Payload root: v1 files sit at the snapshot root, v2 under
+	// data/ (F05). A symlinked v2 payload dir is refused, never
+	// read through.
+	payloadAbs := snapAbs
+	if man.Version == manifestVersionV2 {
+		payloadAbs = filepath.Join(snapAbs, payloadDirName)
+		if err := refuseSymlinkRootDir(payloadAbs, "snapshot payload dir", false); err != nil {
+			return err
+		}
+	}
+	payloadResolved, err := resolveExistingPrefix(payloadAbs)
+	if err != nil {
+		return fmt.Errorf("backup: resolve snapshot payload dir %q: %w", payloadAbs, err)
 	}
 	// Canonicalise manifest paths once, before any policy
 	// decision: filepath.Join cleans, so matching f.Path
@@ -664,10 +832,6 @@ func Restore(snapshotPath, dataDir string) error {
 	}
 	_, liveKeyErr := os.Stat(filepath.Join(dataDir, pendingCardsKeyFileName))
 	restorePendingPair := inManifest[pendingCardsFileName] && inManifest[pendingCardsKeyFileName] && liveKeyErr != nil
-	dataAbs, err := filepath.Abs(dataDir)
-	if err != nil {
-		return fmt.Errorf("backup: resolve data dir: %w", err)
-	}
 	// Resolve the data dir root the same way destinations are
 	// resolved, so a data dir under a symlinked prefix (macOS
 	// /var -> /private/var) compares equal on both sides. A
@@ -699,6 +863,13 @@ func Restore(snapshotPath, dataDir string) error {
 		if skip(f.Path) {
 			continue
 		}
+		// Fail closed on a snapshot-side alias before anything
+		// is read (bkprestore1307): a symlinked intermediate
+		// dir inside the snapshot would pull an outside file
+		// in under the crafter's manifest hash.
+		if snapshotSrcAliases(payloadResolved, f.Path) {
+			return fmt.Errorf("backup: snapshot entry %q resolves through a symlinked directory; restore refused", f.Path)
+		}
 		// Fail closed on absurd manifest modes before anything
 		// is written (P1-5 partial, r230): see absurdManifestMode.
 		// Skipped entries are exempt, like hash verification — an
@@ -706,7 +877,7 @@ func Restore(snapshotPath, dataDir string) error {
 		if absurdManifestMode(f.Mode) {
 			return fmt.Errorf("backup: manifest in %q has absurd mode %v for %q; restore refused", snapAbs, f.Mode, f.Path)
 		}
-		p := filepath.Join(snapAbs, filepath.FromSlash(f.Path))
+		p := filepath.Join(payloadAbs, filepath.FromSlash(f.Path))
 		sum, err := hashFile(p)
 		if err != nil {
 			return fmt.Errorf("backup: verify %q: %w", f.Path, err)
@@ -725,16 +896,204 @@ func Restore(snapshotPath, dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("backup: create data dir: %w", err)
 	}
+	// Re-check the data root after creation (bkprestore1307,
+	// bkpsnap1306 pre+post shape): a link swapped in between
+	// the first check and MkdirAll must not be written through.
+	if err := refuseSymlinkRootDir(dataAbs, "data dir", false); err != nil {
+		return err
+	}
+	// F06: recover a restore interrupted mid-install before
+	// starting a new one, so the data dir returns to the whole
+	// previous state first.
+	if err := recoverInterruptedRestore(dataDir); err != nil {
+		return err
+	}
+	var entries []manifestFile
+	seen := map[string]bool{}
 	for _, f := range man.Files {
 		if skip(f.Path) {
-			// Never replace a live lock file or a live
-			// pending-cards .key (see skip set above).
 			continue
 		}
-		src := filepath.Join(snapAbs, filepath.FromSlash(f.Path))
+		if seen[f.Path] {
+			return fmt.Errorf("backup: manifest has duplicate path %q; restore refused", f.Path)
+		}
+		seen[f.Path] = true
+		if snapshotSrcAliases(payloadResolved, f.Path) {
+			return fmt.Errorf("backup: snapshot entry %q resolves through a symlinked directory; restore refused", f.Path)
+		}
+		// Preflight every destination before writing anything:
+		// a directory (or non-dir ancestor) where a file must
+		// land refuses the whole restore with the previous
+		// state untouched.
+		if err := preflightRestoreDst(dataDir, f.Path); err != nil {
+			return err
+		}
+		entries = append(entries, f)
+	}
+	// Stage verified copies inside the data dir (same
+	// filesystem, so install is rename). A staging failure —
+	// including no free space — happens before any destination
+	// is touched.
+	stageDir, err := os.MkdirTemp(dataDir, restoreStagePrefix+"*")
+	if err != nil {
+		return fmt.Errorf("backup: create restore staging dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	journal := restoreJournal{State: "staging"}
+	for _, f := range entries {
+		src := filepath.Join(payloadAbs, filepath.FromSlash(f.Path))
+		staged := filepath.Join(stageDir, "new", filepath.FromSlash(f.Path))
+		sum, err := copyFileHashed(src, staged, f.Mode)
+		if err != nil {
+			return fmt.Errorf("backup: stage %q: %w", f.Path, err)
+		}
+		if sum != f.SHA256 {
+			return fmt.Errorf("backup: staged %q hash mismatch; restore refused", f.Path)
+		}
 		dst := filepath.Join(dataDir, filepath.FromSlash(f.Path))
-		if _, err := copyFileHashed(src, dst, f.Mode); err != nil {
-			return fmt.Errorf("backup: restore %q: %w", f.Path, err)
+		je := restoreJournalEntry{Path: f.Path}
+		if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+			je.Existed = true
+			je.Mode = fi.Mode().Perm()
+			backupCopy := filepath.Join(stageDir, "old", filepath.FromSlash(f.Path))
+			if _, err := copyFileHashed(dst, backupCopy, fi.Mode()); err != nil {
+				return fmt.Errorf("backup: save previous %q for rollback: %w", f.Path, err)
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("backup: stat destination %q: %w", f.Path, err)
+		}
+		journal.Entries = append(journal.Entries, je)
+	}
+	// Journal before install: if the process dies mid-install,
+	// the next Restore finds stage+journal and rolls back to
+	// the whole previous state (recoverInterruptedRestore).
+	journal.State = "installing"
+	jdata, err := json.Marshal(journal)
+	if err != nil {
+		return fmt.Errorf("backup: encode restore journal: %w", err)
+	}
+	if err := writeManifestFile(filepath.Join(stageDir, restoreJournalName), jdata); err != nil {
+		return fmt.Errorf("backup: write restore journal: %w", err)
+	}
+	var installed []restoreJournalEntry
+	for i, f := range entries {
+		if restoreInstallHook != nil {
+			if err := restoreInstallHook(f.Path); err != nil {
+				rbErr := rollbackRestore(dataDir, stageDir, installed)
+				if rbErr != nil {
+					return fmt.Errorf("backup: restore %q: %w (rollback also failed: %v; staging kept at %q)", f.Path, err, rbErr, stageDir)
+				}
+				return fmt.Errorf("backup: restore %q: %w (rolled back to previous state)", f.Path, err)
+			}
+		}
+		dst := filepath.Join(dataDir, filepath.FromSlash(f.Path))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			rbErr := rollbackRestore(dataDir, stageDir, installed)
+			if rbErr != nil {
+				return fmt.Errorf("backup: restore %q: %w (rollback also failed: %v)", f.Path, err, rbErr)
+			}
+			return fmt.Errorf("backup: restore %q: %w (rolled back to previous state)", f.Path, err)
+		}
+		staged := filepath.Join(stageDir, "new", filepath.FromSlash(f.Path))
+		if err := os.Rename(staged, dst); err != nil {
+			rbErr := rollbackRestore(dataDir, stageDir, installed)
+			if rbErr != nil {
+				return fmt.Errorf("backup: restore %q: %w (rollback also failed: %v)", f.Path, err, rbErr)
+			}
+			return fmt.Errorf("backup: restore %q: %w (rolled back to previous state)", f.Path, err)
+		}
+		installed = append(installed, journal.Entries[i])
+	}
+	return nil
+}
+
+const restoreStagePrefix = ".orion-restore-staging-"
+const restoreJournalName = "restore-journal.json"
+
+// restoreInstallHook is a test seam: when set, it runs before
+// each install rename and may fail the install.
+var restoreInstallHook func(relSlash string) error
+
+type restoreJournalEntry struct {
+	Path    string      `json:"path"`
+	Existed bool        `json:"existed"`
+	Mode    fs.FileMode `json:"mode,omitempty"`
+}
+
+type restoreJournal struct {
+	State   string                `json:"state"`
+	Entries []restoreJournalEntry `json:"entries"`
+}
+
+func preflightRestoreDst(dataDir, relSlash string) error {
+	parts := strings.Split(relSlash, "/")
+	cur := dataDir
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // remaining tail does not exist yet
+			}
+			return fmt.Errorf("backup: preflight %q: %w", relSlash, err)
+		}
+		last := i == len(parts)-1
+		if !last && !fi.IsDir() {
+			return fmt.Errorf("backup: destination %q conflicts with existing non-directory %q; restore refused", relSlash, strings.Join(parts[:i+1], "/"))
+		}
+		if last && fi.IsDir() {
+			return fmt.Errorf("backup: destination %q is an existing directory; restore refused", relSlash)
+		}
+		if last && !fi.Mode().IsRegular() && fi.Mode()&fs.ModeSymlink == 0 {
+			return fmt.Errorf("backup: destination %q is not a regular file; restore refused", relSlash)
+		}
+	}
+	return nil
+}
+
+func rollbackRestore(dataDir, stageDir string, installed []restoreJournalEntry) error {
+	for i := len(installed) - 1; i >= 0; i-- {
+		je := installed[i]
+		dst := filepath.Join(dataDir, filepath.FromSlash(je.Path))
+		if !je.Existed {
+			if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove installed %q: %w", je.Path, err)
+			}
+			continue
+		}
+		old := filepath.Join(stageDir, "old", filepath.FromSlash(je.Path))
+		if _, err := copyFileHashed(old, dst, je.Mode); err != nil {
+			return fmt.Errorf("restore previous %q: %w", je.Path, err)
+		}
+	}
+	return nil
+}
+
+// recoverInterruptedRestore rolls back any staging dir left by
+// a restore that died mid-install (journal state "installing"),
+// then removes it. Staging dirs without a journal never touched
+// a destination and are simply removed.
+func recoverInterruptedRestore(dataDir string) error {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return fmt.Errorf("backup: scan data dir for interrupted restore: %w", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), restoreStagePrefix) {
+			continue
+		}
+		stageDir := filepath.Join(dataDir, e.Name())
+		jdata, err := os.ReadFile(filepath.Join(stageDir, restoreJournalName))
+		if err == nil {
+			var journal restoreJournal
+			if jerr := json.Unmarshal(jdata, &journal); jerr == nil && journal.State == "installing" {
+				if rbErr := rollbackRestore(dataDir, stageDir, journal.Entries); rbErr != nil {
+					return fmt.Errorf("backup: recover interrupted restore in %q: %w", stageDir, rbErr)
+				}
+			}
+		}
+		if err := os.RemoveAll(stageDir); err != nil {
+			return fmt.Errorf("backup: remove interrupted restore staging %q: %w", stageDir, err)
 		}
 	}
 	return nil
@@ -760,6 +1119,14 @@ func hashFile(path string) (string, error) {
 // Snapshot removes it — but a hand-made directory is possible)
 // must not hide the good snapshots.
 func List(backupDir string) ([]SnapshotInfo, error) {
+	// Root-leg containment (bkprestore1307): ReadDir followed a
+	// planted symlink at backupDir and reported the target's
+	// snapshots — which Prune then RemoveAll'd outside the
+	// intended root. Refuse a symlinked/non-dir final
+	// component; absent stays nil, nil; ancestors allowed.
+	if err := refuseSymlinkRootDir(backupDir, "backup dir", true); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(backupDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -778,7 +1145,7 @@ func List(backupDir string) ([]SnapshotInfo, error) {
 			continue
 		}
 		var man manifest
-		if err := json.Unmarshal(manData, &man); err != nil || man.Version != manifestVersion {
+		if err := json.Unmarshal(manData, &man); err != nil || !supportedManifestVersion(man.Version) {
 			continue
 		}
 		var total int64

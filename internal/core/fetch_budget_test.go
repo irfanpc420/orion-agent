@@ -97,10 +97,10 @@ func TestSystemPromptAnswerFromSearchGuidance(t *testing.T) {
 	a := newTestAgent(t, testConfig(5), &fakeProvider{}, tools.NewRegistry(), newFakeStore())
 	p := a.SystemPrompt()
 	for _, want := range []string{
-		"snippets often already answer",
-		"answer directly without fetching",
-		"only when the snippets are insufficient or contradict",
-		"one good fetch over several speculative ones",
+		"web_search snippets often answer directly",
+		"then don't fetch",
+		"Fetch only if insufficient/contradictory",
+		"one good fetch, stop once answerable",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("SystemPrompt missing answer-from-search guidance %q", want)
@@ -120,7 +120,7 @@ func TestFetchBudgetCapsFollowUpFetchesAfterSearch(t *testing.T) {
 		[2]string{"web_fetch", fetchArgs(4)},
 	)
 	a, _, fetch, mem := fetchBudgetAgent(t, prov, fakeSearchResults)
-	out, err := a.Run(context.Background(), "dhaka niye research kore page gula compare koro") // r663: non-weather vehicle (weather is single-call deterministic now)
+	out, err := a.Run(context.Background(), "dhaka niye research kore page gula compare koro")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

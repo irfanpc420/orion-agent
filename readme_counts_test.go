@@ -371,10 +371,16 @@ func TestReadmeCounts(t *testing.T) {
 			listed[trimmed] = true
 			total++
 		}
-		if strings.HasPrefix(line, "ok\t") || strings.HasPrefix(line, "ok  \t") {
+		// Package result lines are "ok  \t<pkg>\t<time>" and
+		// "?   \t<pkg>\t[no test files]" — go pads the marker
+		// column, so match the first field, not a fixed prefix
+		// (F40: the fixed "?  \t" prefix missed the real
+		// three-space form and hid the one no-test package,
+		// internal/taskid, from the published package total).
+		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "ok" {
 			greenPackages++
 			totalPackages++
-		} else if strings.HasPrefix(line, "?\t") || strings.HasPrefix(line, "?  \t") {
+		} else if len(fields) >= 2 && fields[0] == "?" {
 			totalPackages++
 		}
 	}
@@ -477,10 +483,11 @@ func TestReadmeCounts(t *testing.T) {
 	// inventory): each must still exist in the listed set, and
 	// the docs' skip count must equal exactly this set.
 	knownSkips := []string{
-		"TestOllamaSmokeIfAvailable", // no ollama binary on this host
-		"TestLiveOllamaAgentE2E",     // opt-in live E2E (ORION_LIVE_OLLAMA_E2E=1)
-		"TestLiveOllamaMultiTurnE2E", // opt-in live E2E (ORION_LIVE_OLLAMA_E2E=1)
-		"TestFakeMCPServerProcess",   // helper entry point, skips unless ORION_TEST_FAKE_MCP_SERVER=1
+		"TestOllamaSmokeIfAvailable",   // no ollama binary on this host
+		"TestLiveOllamaAgentE2E",       // opt-in live E2E (ORION_LIVE_OLLAMA_E2E=1)
+		"TestLiveOllamaMultiTurnE2E",   // opt-in live E2E (ORION_LIVE_OLLAMA_E2E=1)
+		"TestFakeMCPServerProcess",     // helper entry point, skips unless ORION_TEST_FAKE_MCP_SERVER=1
+		"TestEvalHarness907CorpusFile", // opt-in corpus file (ORION_EVAL_CORPUS907), corpus lives on staging notes
 	}
 	for _, name := range knownSkips {
 		if !listed[name] {

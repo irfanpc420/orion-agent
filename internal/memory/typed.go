@@ -34,6 +34,9 @@
 package memory
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -46,6 +49,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // MemoryType is one of the four typed-memory types.
@@ -170,8 +174,8 @@ type TypedMemory struct {
 	Confidence float64
 	// ContentHash is the hex SHA-256 of the normalised body content
 	// the memory was backfilled from (before the provenance note).
-	// Backfill dedups on slug + this hash, so re-runs are idempotent
-	// even across sources. Empty for direct saves.
+	// Backfill dedups on name identity + this hash, so re-runs are
+	// idempotent even across sources. Empty for direct saves.
 	ContentHash string
 	// UpdatedAt is the file's modification time when loaded from disk
 	// (zero when the memory was constructed in memory and not saved).
@@ -230,17 +234,80 @@ func (m TypedMemory) Validate() error {
 	return nil
 }
 
-// Slugify converts a memory name into a safe file-name stem: lowercase,
-// runs of non-alphanumeric characters become a single hyphen, leading
-// and trailing hyphens trimmed. A name with no alphanumeric characters
-// at all becomes "memory". The result is capped at 100 characters so
-// file names stay sane.
+// maxSlugBytes bounds a slug (the file ID stem) in BYTES, not
+// runes: 100 Bengali runes are ~300 bytes, over the 255-byte
+// filename limit (F08). 96 keeps slug+".md" far under the limit on
+// every filesystem while leaving ordinary names untouched.
+const maxSlugBytes = 96
+
+// Slugify converts a memory name into a safe file-name stem:
+// lowercase, runs of non-word characters become a single hyphen,
+// leading and trailing hyphens trimmed. Word characters are
+// letters, digits AND combining marks — Bengali vowel signs are
+// marks, and dropping them made কাল and কুল collide on one slug
+// (F07). A name with no word characters at all becomes "memory".
+//
+// The result is byte-bounded (maxSlugBytes). A name whose slug
+// would exceed the bound is truncated on a rune boundary and
+// suffixed with a hash of the full name, so long names sharing a
+// prefix still get distinct file IDs; the full Unicode name lives
+// in the frontmatter metadata, never only in the file name.
+//
+// A slug is a file ID, not an identity: different names can still
+// slug-collide ("Deploy Day" / "deploy-day"), so every store
+// operation verifies the stored name before reading, overwriting
+// or deleting (see SameMemoryName).
 func Slugify(name string) string {
+	s := slugifyRunes(name, true)
+	if s == "" {
+		return "memory"
+	}
+	if len(s) <= maxSlugBytes {
+		return s
+	}
+	sum := sha256.Sum256([]byte(MemoryIdentityKey(name)))
+	suffix := "-" + hex.EncodeToString(sum[:8])
+	prefix := s
+	// Truncate on a rune boundary: a byte cut can split a
+	// multi-byte rune and yield an invalid-UTF-8 slug.
+	for len(prefix) > maxSlugBytes-len(suffix) {
+		_, size := utf8.DecodeLastRuneInString(prefix)
+		prefix = prefix[:len(prefix)-size]
+	}
+	prefix = strings.Trim(prefix, "-")
+	if prefix == "" {
+		prefix = "memory"
+	}
+	return prefix + suffix
+}
+
+// legacySlugify is the pre-F07 slug: combining marks dropped,
+// capped at 100 runes. Existing files may live under it (কাল at
+// ক-ল.md), so lookups check it as a fallback — always verifying
+// the stored name, because the legacy slug is exactly where
+// distinct names collide.
+func legacySlugify(name string) string {
+	s := slugifyRunes(name, false)
+	if s == "" {
+		return "memory"
+	}
+	if r := []rune(s); len(r) > 100 {
+		s = strings.Trim(string(r[:100]), "-")
+		if s == "" {
+			return "memory"
+		}
+	}
+	return s
+}
+
+// slugifyRunes is the shared slug core. keepMarks selects the
+// current (true) or legacy (false) treatment of combining marks.
+func slugifyRunes(name string, keepMarks bool) string {
 	var b strings.Builder
 	lastHyphen := true // treat the start as a hyphen so leading junk is dropped
 	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
 		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || (keepMarks && unicode.IsMark(r)):
 			b.WriteRune(r)
 			lastHyphen = false
 		default:
@@ -250,20 +317,28 @@ func Slugify(name string) string {
 			}
 		}
 	}
-	s := strings.Trim(b.String(), "-")
-	if s == "" {
-		return "memory"
-	}
-	// Cap at 100 RUNES, not bytes: a byte cut can split a
-	// multi-byte rune (e.g. a long Bengali name) and yield an
-	// invalid-UTF-8 slug.
-	if r := []rune(s); len(r) > 100 {
-		s = strings.Trim(string(r[:100]), "-")
-		if s == "" {
-			return "memory"
-		}
-	}
-	return s
+	return strings.Trim(b.String(), "-")
+}
+
+// SameMemoryName reports whether two names identify the same
+// typed memory: equal after trimming, case-insensitively. This —
+// never slug equality — is the identity rule for save/load/delete
+// and for pipeline/backfill merge lookups (F07).
+func SameMemoryName(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// MemoryIdentityKey is the map key form of SameMemoryName.
+func MemoryIdentityKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// SlugMatchesMemoryName reports whether slug is a file ID this
+// name could live under: the current slug, or the legacy
+// mark-stripped slug a pre-F07 file (or a proposal stored before
+// the fix) may still carry.
+func SlugMatchesMemoryName(slug, name string) bool {
+	return slug == Slugify(name) || slug == legacySlugify(name)
 }
 
 // memoriesDirName is the subdirectory of the data dir holding typed files.
@@ -341,6 +416,32 @@ func WithMigrateOnOpen(store *FileStore) TypedStoreOption {
 	return func(o *typedStoreOptions) { o.migrateFrom = store }
 }
 
+// checkMemoriesDir refuses a symlinked/non-directory memories dir
+// (typedsave1279): MkdirAll is a no-op on a planted symlink dir,
+// after which the temp+rename write, reads and Delete all landed
+// in the resolved target, outside the intended dir — planted .md
+// text entered typed recall context and Save/Delete wrote/removed
+// the target's files (same CreateTemp+Rename class as
+// sidesave1268..sesssave1278). Callers fail open (typed recall
+// disabled). An absent dir is not an error here; creation
+// re-checks after MkdirAll. A symlinked ancestor above the final
+// dir is still allowed.
+func checkMemoriesDir(dir string) error {
+	// memclean1315: Clean first — Lstat("link/")/Lstat("link/.")
+	// report the target dir, skipping the typedsave1279 refusal.
+	info, err := os.Lstat(filepath.Clean(dir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("memory: stat memories dir %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("memory: memories dir %q is not a directory (symlink refused)", dir)
+	}
+	return nil
+}
+
 // NewTypedStore opens (or creates) the typed-memory layer rooted at
 // dataDir: it creates <dataDir>/memories (0700) when missing. It does
 // not read or validate existing files at open time — a corrupt file is
@@ -355,6 +456,9 @@ func NewTypedStore(dataDir string, opts ...TypedStoreOption) (*TypedStore, error
 		opt(&o)
 	}
 	memoriesDir := filepath.Join(dataDir, memoriesDirName)
+	if err := checkMemoriesDir(memoriesDir); err != nil {
+		return nil, err
+	}
 	// Only a directory this call creates gets its mode enforced
 	// (0700); a pre-existing directory is left exactly as it is
 	// (same rule as NewFileStore).
@@ -362,6 +466,12 @@ func NewTypedStore(dataDir string, opts ...TypedStoreOption) (*TypedStore, error
 	created := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(memoriesDir, 0o700); err != nil {
 		return nil, fmt.Errorf("memory: create memories dir %q: %w", memoriesDir, err)
+	}
+	if err := checkMemoriesDir(memoriesDir); err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(filepath.Clean(memoriesDir)); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("memory: memories dir %q is not a directory (symlink refused)", memoriesDir)
 	}
 	if created {
 		// MkdirAll applies the mode subject to umask, so enforce
@@ -399,9 +509,97 @@ func (s *TypedStore) MemoriesDir() string { return s.memoriesDir }
 // DataDir returns the data directory this store is rooted at.
 func (s *TypedStore) DataDir() string { return s.dataDir }
 
-// Save validates and writes a typed memory, atomically. The file name
-// is the slug of the memory name plus ".md". Saving a memory whose
-// slug already exists overwrites that file (same slug = same memory).
+// resolvedMemoryFile is one on-disk typed file whose stored name
+// was verified against a lookup.
+type resolvedMemoryFile struct {
+	fileName string
+	mem      TypedMemory
+}
+
+// readNamedFileLocked reads and parses one file inside the
+// memories directory. A missing file is exists=false, not an
+// error; an unparseable file is an error — its identity cannot be
+// verified, so no operation may treat it as absent and overwrite
+// or delete it blind. Callers must hold s.mu.
+func (s *TypedStore) readNamedFileLocked(fileName string) (TypedMemory, bool, error) {
+	data, err := readMemoryFileBounded(filepath.Join(s.memoriesDir, fileName), maxTypedMemoryBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return TypedMemory{}, false, nil
+		}
+		return TypedMemory{}, false, err
+	}
+	m, err := ParseTypedMemory(data)
+	if err != nil {
+		return TypedMemory{}, true, err
+	}
+	if info, err := os.Stat(filepath.Join(s.memoriesDir, fileName)); err == nil {
+		m.UpdatedAt = info.ModTime().UTC()
+	}
+	return m, true, nil
+}
+
+// scanByNameLocked returns every parseable file whose stored name
+// is the same memory as name (SameMemoryName), in file-name
+// order. Unparseable files are skipped here — they surface via
+// List/Headers, and the primary/legacy path checks in the callers
+// refuse to touch an unparseable file at the addressed path.
+// Callers must hold s.mu.
+func (s *TypedStore) scanByNameLocked(name string) ([]resolvedMemoryFile, error) {
+	entries, err := s.listEntriesLocked()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTypedAggregate(entries); err != nil {
+		return nil, err
+	}
+	var out []resolvedMemoryFile
+	for _, e := range entries {
+		m, exists, err := s.readNamedFileLocked(e.Name())
+		if err != nil || !exists {
+			continue
+		}
+		if SameMemoryName(m.Name, name) {
+			out = append(out, resolvedMemoryFile{fileName: e.Name(), mem: m})
+		}
+	}
+	return out, nil
+}
+
+// candidateFileNames returns the preferred file ID for name plus
+// the legacy ID when it differs, in lookup order.
+func candidateFileNames(name string) []string {
+	primary := Slugify(name) + ".md"
+	// A legacy file name over the 255-byte filename limit can
+	// never have been created (the old save failed on it, F08),
+	// and probing it only yields ENAMETOOLONG.
+	if legacy := legacySlugify(name) + ".md"; legacy != primary && len(legacy) <= 255 {
+		return []string{primary, legacy}
+	}
+	return []string{primary}
+}
+
+// isSymlinkFile reports whether fileName inside the memories
+// directory is a symlink. Save/Delete act on the link itself
+// (rename replaces it, remove unlinks it) and never follow it to
+// its target (typedsave1279), so a symlinked candidate needs no
+// name verification of the target's contents.
+func (s *TypedStore) isSymlinkFile(fileName string) bool {
+	info, err := os.Lstat(filepath.Join(s.memoriesDir, fileName))
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// Save validates and writes a typed memory, atomically. The file
+// name is the slug of the memory name plus ".md"; the full name
+// is stored in the frontmatter. Identity is the name, not the
+// slug (F07): saving a name whose slug file already holds a
+// DIFFERENT memory is refused, never an overwrite. Saving the
+// same name updates it in place — migrating a legacy-slug file
+// to the current slug and removing duplicate copies of the same
+// name, so a save never leaves two files for one memory. When
+// the slug file belongs to another memory but this name already
+// lives in an alternate file (backfill collision), that file is
+// updated in place instead.
 // Project memories have relative dates in the body converted to
 // absolute dates relative to the save time before writing.
 //
@@ -427,39 +625,168 @@ func (s *TypedStore) Save(m TypedMemory) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.writeFileLocked(Slugify(m.Name)+".md", data)
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return err
+	}
+	primary := Slugify(m.Name) + ".md"
+	existing, exists, err := s.readNamedFileLocked(primary)
+	if s.isSymlinkFile(primary) {
+		// A symlinked target is replaced by the atomic rename,
+		// never followed: the link target's contents are not
+		// this memory and must not block or be overwritten.
+		existing, exists, err = TypedMemory{}, false, nil
+	}
+	if err != nil {
+		return fmt.Errorf("memory: save typed memory %q: existing file %q cannot be verified, refusing to overwrite it: %w", m.Name, primary, err)
+	}
+	matches, err := s.scanByNameLocked(m.Name)
+	if err != nil {
+		return err
+	}
+	target := primary
+	if exists && !SameMemoryName(existing.Name, m.Name) {
+		// The slug file is another memory. Only an existing
+		// alternate file for THIS name may be updated.
+		if len(matches) == 0 {
+			return fmt.Errorf("memory: save typed memory %q: slug %q already holds a different memory %q; refusing to overwrite it (rename one of them)", m.Name, Slugify(m.Name), existing.Name)
+		}
+		target = matches[0].fileName
+	}
+	if err := s.writeFileLocked(target, data); err != nil {
+		return err
+	}
+	// Remove duplicate copies of this same name elsewhere (a
+	// legacy-slug file being migrated, a backfill alternate):
+	// one memory, one file.
+	for _, dup := range matches {
+		if dup.fileName == target {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.memoriesDir, dup.fileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("memory: save typed memory %q: wrote %q but could not remove duplicate copy %q: %w", m.Name, target, dup.fileName, err)
+		}
+	}
+	return nil
 }
 
-// Load reads a typed memory by name (slugified to the file name). It
-// reports found=false when no file exists for that name.
+// Load reads a typed memory by exact name (SameMemoryName). It
+// reports found=false when no file stores that name — a file at
+// the slug path storing a different name is a different memory
+// and is never returned (F07). Legacy-slug files and backfill
+// alternate files are found by their stored name.
 func (s *TypedStore) Load(name string) (TypedMemory, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	data, err := readMemoryFileBounded(filepath.Join(s.memoriesDir, Slugify(name)+".md"), maxTypedMemoryBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return TypedMemory{}, false, nil
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return TypedMemory{}, false, err
+	}
+	for _, fileName := range candidateFileNames(name) {
+		m, exists, err := s.readNamedFileLocked(fileName)
+		if err != nil {
+			return TypedMemory{}, false, fmt.Errorf("memory: read typed memory %q: %w", name, err)
 		}
-		return TypedMemory{}, false, fmt.Errorf("memory: read typed memory %q: %w", name, err)
+		if exists && SameMemoryName(m.Name, name) {
+			return m, true, nil
+		}
 	}
-	m, err := ParseTypedMemory(data)
+	matches, err := s.scanByNameLocked(name)
 	if err != nil {
-		return TypedMemory{}, false, fmt.Errorf("memory: parse typed memory %q: %w", name, err)
+		return TypedMemory{}, false, err
 	}
-	if info, err := os.Stat(filepath.Join(s.memoriesDir, Slugify(name)+".md")); err == nil {
-		m.UpdatedAt = info.ModTime().UTC()
+	if len(matches) == 0 {
+		return TypedMemory{}, false, nil
 	}
-	return m, true, nil
+	return matches[0].mem, true, nil
 }
 
-// Delete removes a typed memory by name. Deleting a memory that does
-// not exist is a no-op, not an error.
+// LoadBySlug reads the memory a stored proposal addresses by
+// slug. A slug is not an identity, so this resolves only when
+// exactly one distinct memory name matches the slug (current or
+// legacy form); several distinct names slug-colliding is an
+// ambiguity error, never first-wins. Callers that know the name
+// must use Load instead.
+func (s *TypedStore) LoadBySlug(slug string) (TypedMemory, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return TypedMemory{}, false, err
+	}
+	entries, err := s.listEntriesLocked()
+	if err != nil {
+		return TypedMemory{}, false, err
+	}
+	if err := checkTypedAggregate(entries); err != nil {
+		return TypedMemory{}, false, err
+	}
+	var matches []resolvedMemoryFile
+	seen := map[string]bool{}
+	consider := func(fileName string) {
+		if seen[fileName] {
+			return
+		}
+		seen[fileName] = true
+		m, exists, err := s.readNamedFileLocked(fileName)
+		if err == nil && exists && SlugMatchesMemoryName(slug, m.Name) {
+			matches = append(matches, resolvedMemoryFile{fileName: fileName, mem: m})
+		}
+	}
+	// The addressed file first (it may be a symlink the scan
+	// skips), then every other file, so a collision hiding in an
+	// alternate file is still seen.
+	consider(slug + ".md")
+	for _, e := range entries {
+		consider(e.Name())
+	}
+	if len(matches) == 0 {
+		return TypedMemory{}, false, nil
+	}
+	for _, other := range matches[1:] {
+		if !SameMemoryName(other.mem.Name, matches[0].mem.Name) {
+			return TypedMemory{}, false, fmt.Errorf("memory: slug %q is ambiguous: it matches both %q and %q; refusing to guess", slug, matches[0].mem.Name, other.mem.Name)
+		}
+	}
+	return matches[0].mem, true, nil
+}
+
+// Delete removes every file storing exactly this name
+// (SameMemoryName): the slug file, a legacy-slug file and any
+// backfill alternate. A slug file storing a different name is
+// left untouched (F07). Deleting a memory that does not exist
+// is a no-op, not an error; an unparseable file at the addressed
+// path is refused, since its identity cannot be verified.
 func (s *TypedStore) Delete(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(filepath.Join(s.memoriesDir, Slugify(name)+".md"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("memory: delete typed memory %q: %w", name, err)
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return err
+	}
+	targets := map[string]bool{}
+	for _, fileName := range candidateFileNames(name) {
+		if s.isSymlinkFile(fileName) {
+			// Unlinking removes the link, never its target.
+			targets[fileName] = true
+			continue
+		}
+		m, exists, err := s.readNamedFileLocked(fileName)
+		if err != nil {
+			return fmt.Errorf("memory: delete typed memory %q: existing file %q cannot be verified, refusing to delete it: %w", name, fileName, err)
+		}
+		if exists && SameMemoryName(m.Name, name) {
+			targets[fileName] = true
+		}
+	}
+	matches, err := s.scanByNameLocked(name)
+	if err != nil {
+		return err
+	}
+	for _, match := range matches {
+		targets[match.fileName] = true
+	}
+	for fileName := range targets {
+		err := os.Remove(filepath.Join(s.memoriesDir, fileName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("memory: delete typed memory %q: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -567,14 +894,30 @@ func (s *TypedStore) Headers() ([]MemoryHeader, error) {
 
 // listEntriesLocked returns the *.md files in the memories directory.
 // Callers must hold s.mu (read or write).
+//
+// typedlink1332: symlinked *.md entries are skipped. DirEntry.IsDir
+// is false for a symlink to a file, so a planted link passed the
+// filter and List/Headers/Footprint/scanExistingLocked read through
+// it, pulling an outside .md into typed recall (the dir itself was
+// already guarded by checkMemoriesDir). Enumeration therefore only
+// ever yields real entries inside the memories dir; a symlinked
+// ancestor above the dir is still allowed, and explicit Load(name)
+// keeps its pinned symlink-follow semantics
+// (TestStatecap16TypedSymlinkPinned). Residual: a real file swapped
+// for a symlink between this ReadDir and a consumer's path read
+// would still be followed — closing that needs root-bound reads in
+// every consumer, left for reviewer decision.
 func (s *TypedStore) listEntriesLocked() ([]os.DirEntry, error) {
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(s.memoriesDir)
 	if err != nil {
 		return nil, fmt.Errorf("memory: list memories dir %q: %w", s.memoriesDir, err)
 	}
 	out := entries[:0]
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
 		out = append(out, e)
@@ -586,12 +929,45 @@ func (s *TypedStore) listEntriesLocked() ([]os.DirEntry, error) {
 // memories directory: temp file (0600) + fsync + rename + directory
 // fsync, mirroring FileStore.saveLocked. Callers must hold s.mu (write).
 func (s *TypedStore) writeFileLocked(fileName string, data []byte) error {
-	tmp, err := os.CreateTemp(s.memoriesDir, ".memory-*.tmp")
-	if err != nil {
-		return fmt.Errorf("memory: create temp file: %w", err)
+	// F10: the write cap matches the read cap, frontmatter
+	// header included. An over-cap file would be accepted here
+	// and refused by every later Load/List/Headers, so reject
+	// before touching the previous good file.
+	if len(data) > maxTypedMemoryBytes {
+		return fmt.Errorf("memory: typed memory %q encoded %d bytes over %d byte cap; refusing to write (previous file preserved)", fileName, len(data), maxTypedMemoryBytes)
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	if err := checkMemoriesDir(s.memoriesDir); err != nil {
+		return err
+	}
+	// typedsave1279: write through os.OpenRoot so a dir swapped
+	// for a symlink after the Lstat check cannot make the
+	// temp+rename land outside the intended dir. Rename replaces
+	// a symlinked target file itself, never follows it.
+	root, err := os.OpenRoot(s.memoriesDir)
+	if err != nil {
+		return fmt.Errorf("memory: open memories dir %q: %w", s.memoriesDir, err)
+	}
+	defer root.Close()
+	var tmp *os.File
+	var tmpName string
+	for i := 0; i < 8; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return fmt.Errorf("memory: temp file suffix: %w", err)
+		}
+		tmpName = ".memory-" + hex.EncodeToString(suffix[:]) + ".tmp"
+		tmp, err = root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("memory: create temp file: %w", err)
+		}
+	}
+	if tmp == nil {
+		return errors.New("memory: create temp file: too many collisions")
+	}
+	defer root.Remove(tmpName) // no-op after a successful rename
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		return fmt.Errorf("memory: chmod temp file: %w", err)
@@ -607,7 +983,7 @@ func (s *TypedStore) writeFileLocked(fileName string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("memory: close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(s.memoriesDir, fileName)); err != nil {
+	if err := root.Rename(tmpName, fileName); err != nil {
 		return fmt.Errorf("memory: rename temp file to %q: %w", fileName, err)
 	}
 	if err := syncDir(s.memoriesDir); err != nil {

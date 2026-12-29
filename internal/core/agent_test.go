@@ -316,6 +316,10 @@ func newTestAgent(t *testing.T, cfg *config.Config, p model.Provider, reg *tools
 		// big-result test must never persist into the live
 		// ~/.orion/tool-results.
 		a.toolResultDir = filepath.Join(t.TempDir(), "tool-results")
+		// Same hermeticity for the r1193 persisted side breaker:
+		// a tripping test must never write suppression state
+		// into the live ~/.orion, nor read another test's.
+		a.sideBreakerDir1193 = t.TempDir()
 	}
 	a.SetLogger(log.New(io.Discard, "", 0))
 	return a
@@ -376,13 +380,13 @@ func TestSystemPromptTryFirstAndHumanized(t *testing.T) {
 		"Never predict a tool will fail without trying it",
 		"ask for clarification only when",
 		"never paste raw tool output",
-		"one line saying why it matters",
-		"search first and use fresh results",
-		"in full access a file can be sent from anywhere on the laptop",
-		"never from tier-1 credential paths",
-		"save it in ~/Downloads by default",
-		"if the user names a specific folder or file name",
-		"Never mkdir a download directory",
+		"headline + why-it-matters line",
+		"search first, fresh results only",
+		"Full access: anywhere except",
+		"never tier-1 credential paths",
+		"default ~/Downloads",
+		"or named folder/name",
+		"Never mkdir download dirs",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("SystemPrompt missing try-first/humanized guidance %q", want)

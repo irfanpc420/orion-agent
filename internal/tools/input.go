@@ -535,7 +535,7 @@ func newInputToolWithBudgetMode(budget *CaptureBudget, owner bool, mode accessmo
 		shot:        newScreenshotToolWithBudgetMode(NewCaptureBudget(), true, mode),
 		getenv:      desktopGetenv,
 		childEnv:    desktopChildEnv,
-		lookPath:    exec.LookPath,
+		lookPath:    inputLookPath1234,
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,
 		sleep:       sleepCtx,
@@ -573,6 +573,17 @@ func (t *inputTool) sessionChildEnv() []string {
 		return t.childEnv()
 	}
 	return desktopChildEnv()
+}
+
+// inputLookPath1234 resolves name against the session child
+// env's PATH (~/.local/bin guaranteed, groundpath1234), not
+// the daemon PATH exec.LookPath would use. It backs the
+// tool's lookPath seam (ydotool check + exec) so a
+// user-installed ydotool only in ~/.local/bin resolves
+// exactly as shell_exec finds it. Slash names keep
+// exec.LookPath semantics via lookPathInEnv1227.
+func inputLookPath1234(name string) (string, error) {
+	return lookPathInEnv1227(name, desktopChildEnv())
 }
 
 // sleepCtx sleeps for d or until ctx is done, whichever comes
@@ -707,14 +718,14 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 	// and invalid/failed returns never reach this with a
 	// charged slot they should give back (invalid returns
 	// before the charge; failed calls attempted input).
-	charged := false
+	var refund func()
 	defer func() {
-		if !charged {
+		if refund == nil {
 			return
 		}
 		var te *ToolError
 		if errors.As(err, &te) && te.Kind == "denied" {
-			t.budget.Refund()
+			refund()
 		}
 	}()
 
@@ -968,10 +979,10 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 	// sensitive/focus checks below gets its slot back from the
 	// defer at the top of ExecuteResult — a refusal performed
 	// no input, so it must not burn quota either.
-	if err := t.checkRateLimit(); err != nil {
+	refund, err = t.checkRateLimitFor(ctx)
+	if err != nil {
 		return denied("%v", err)
 	}
-	charged = true
 
 	var summary inputSummary
 	summary.Op = op
@@ -1327,13 +1338,20 @@ func (t *inputTool) defaultWriteKWinHelper() (string, error) {
 func (t *inputTool) defaultRunKWinHelper(ctx context.Context, helperPath string) ([]byte, error) {
 	hctx, cancel := context.WithTimeout(ctx, inputKWinTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(hctx, "python3", append([]string{helperPath}, sensitiveWindowTitles...)...)
-	armInputGroupKill(cmd)
 	// Scrubbed env (audit P1-3/P2-5) with session recovery
 	// (r302), as in ground's helper: the KWin oracle needs the
 	// session bus/display even when the daemon started outside
-	// the session.
-	cmd.Env = t.sessionChildEnv()
+	// the session. groundpath1234: resolve python3 against
+	// that env's PATH (~/.local/bin guaranteed), not the
+	// daemon PATH.
+	env := t.sessionChildEnv()
+	pyPath, err := lookPathInEnv1227("python3", env)
+	if err != nil {
+		return nil, fmt.Errorf("KWin cursor helper failed: %v", err)
+	}
+	cmd := exec.CommandContext(hctx, pyPath, append([]string{helperPath}, sensitiveWindowTitles...)...)
+	armInputGroupKill(cmd)
+	cmd.Env = env
 	// Stdout is the oracle JSON; cap it (r320) like stderr —
 	// a spewing helper must not buffer unboundedly in the
 	// daemon, and truncated JSON must never reach the parser.
@@ -2438,12 +2456,13 @@ func focusMovedToNewWindow(before, after []kwinWindow) bool {
 // must not burn quota).
 func (t *inputTool) tryDiffCapture(ctx context.Context) image.Image {
 	maxPerTurn, maxPerHour := captureLimits(t.mode)
-	if err := t.budget.Charge(t.now(), maxPerTurn, maxPerHour); err != nil {
+	refund, err := t.budget.ChargeFor(ctx, t.now(), maxPerTurn, maxPerHour)
+	if err != nil {
 		return nil
 	}
 	img, err := t.diffCaptureImage(ctx)
 	if err != nil || img == nil {
-		t.budget.Refund()
+		refund()
 		return nil
 	}
 	return img
@@ -3188,21 +3207,26 @@ func (t *inputTool) checkSnapshotGeometry(ctx context.Context, snapshotID string
 // the actual limit for the mode ("at most 15 input calls per
 // turn" default, 150 full).
 func (t *inputTool) checkRateLimit() error {
+	_, err := t.checkRateLimitFor(context.Background())
+	return err
+}
+func (t *inputTool) checkRateLimitFor(ctx context.Context) (func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
 	if !t.lastCall.IsZero() && now.Sub(t.lastCall) < inputMinInterval {
-		return fmt.Errorf("input rate limit: at most one input call per second (last call %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
+		return nil, fmt.Errorf("input rate limit: at most one input call per second (last call %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
 	maxPerTurn, maxPerHour := captureLimits(t.mode)
-	if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
+	refund, err := t.budget.ChargeFor(ctx, now, maxPerTurn, maxPerHour)
+	if err != nil {
 		if errors.Is(err, errCaptureBudgetTurn) {
-			return fmt.Errorf("input rate limit: at most %d input calls per turn", maxPerTurn)
+			return nil, fmt.Errorf("input rate limit: at most %d input calls per turn", maxPerTurn)
 		}
-		return fmt.Errorf("input rate limit: at most %d input calls per hour", maxPerHour)
+		return nil, fmt.Errorf("input rate limit: at most %d input calls per hour", maxPerHour)
 	}
 	t.lastCall = now
-	return nil
+	return refund, nil
 }
 
 // inputDesktopHint is the actionable next step when the KWin

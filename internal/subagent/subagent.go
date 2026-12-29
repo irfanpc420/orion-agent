@@ -16,7 +16,11 @@
 // waiter records the reported usage on the entry (F-A7-2a), so a
 // later GetResult or sweep charges the tokens instead of losing
 // them. UsageSettled on the Result reports whether the usage is
-// final yet.
+// final yet. The task's concurrency slot is likewise held until the
+// executor truly returns (F27): a cancelled/timed-out task is
+// recorded terminal promptly, but it still counts against
+// maxConcurrent while its executor goroutine is alive, so the limit
+// bounds live executors, not just unrecorded tasks.
 package subagent
 
 import (
@@ -703,8 +707,12 @@ func (m *Manager) Forget(id string) bool {
 }
 
 // runTask executes one task's executor and records its outcome. It
-// runs in its own goroutine; it always releases the semaphore slot and
-// marks the WaitGroup done, and closes entry.done exactly once.
+// runs in its own goroutine; it marks the WaitGroup done and closes
+// entry.done exactly once. The semaphore slot is released exactly
+// once, by whichever goroutine observes the executor's return:
+// runTask itself on the normal path, or the late-arrival waiter when
+// cancellation/timeout recorded the task while its executor was
+// still running (F27 — the slot counts live executors).
 // cancel is the task context's cancel function: it is deferred here so
 // the context (and its timer) is released as soon as the task is
 // recorded, instead of living until the per-task timeout.
@@ -796,15 +804,18 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 	// disk (or queued, if the attempt failed not-landed).
 	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
 	_ = m.attemptPersistLocked()
-	// A caller returning from Wait can immediately start the next task.
-	// Release the slot before publishing completion, even if a finish
-	// listener blocks. Shutdown still joins this goroutine through wg.
-	<-m.sem
+	// Ordinary completion publishes capacity before Wait returns. A still
+	// running executor keeps its slot until awaitLateOutcome records usage.
+	if !lateUsage {
+		<-m.sem
+	}
 	close(entry.done)
 	m.mu.Unlock()
-	// S3c: a finished task is the idle-handoff trigger.
-	m.notifyFinish(entry.task.ID, entry.task.ChatID)
 	if lateUsage {
+		// The executor is still running: it keeps counting against
+		// maxConcurrent (F27). Slot ownership transfers to the
+		// waiter, which releases it only after the executor
+		// returns and its late usage is recorded.
 		// Track the late-outcome waiter in m.wg so Shutdown
 		// waits for its persist too: the waiter writes the
 		// settled usage to the snapshot, and a Shutdown that
@@ -819,6 +830,8 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 		m.wg.Add(1)
 		go m.awaitLateOutcome(entry, ch)
 	}
+	// S3c: a finished task is the idle-handoff trigger.
+	m.notifyFinish(entry.task.ID, entry.task.ChatID)
 }
 
 // awaitLateOutcome waits for a timed-out or cancelled task's
@@ -833,8 +846,13 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 // executor goroutine itself (which is stuck inside user code and
 // cannot be interrupted in Go), so no extra bound is imposed: a
 // timer on this waiter would forfeit exactly the late usage it
-// exists to recover, and the entry is already terminal, so the
-// parked waiter holds no semaphore slot and no other resource.
+// exists to recover. The parked waiter DOES hold the task's
+// semaphore slot (F27): the executor is still alive, so it still
+// counts against maxConcurrent, and the slot is released only once
+// the executor returns and the late usage below is recorded. An
+// executor that never returns therefore holds its slot for the
+// Manager's lifetime — that is the limit working as specified, not
+// a leak: the work it bounds is genuinely still running.
 //
 // If the entry left the registry while the waiter was parked —
 // evicted as a last resort when every finished entry was unsettled
@@ -848,6 +866,12 @@ func (m *Manager) awaitLateOutcome(entry *taskEntry, ch <-chan outcome) {
 	// this waiter (bounded by ShutdownTimeout) so no persist can
 	// land after Shutdown returns.
 	defer m.wg.Done()
+	// F27: this waiter owns the task's semaphore slot (transferred
+	// by runTask). Releasing it here — after the outcome is
+	// consumed and the late usage recorded below — means a spawn
+	// that acquires the slot can already see the settled usage,
+	// and no spawn can start while the executor is still alive.
+	defer func() { <-m.sem }()
 	o := <-ch
 	m.mu.Lock()
 	defer m.mu.Unlock()

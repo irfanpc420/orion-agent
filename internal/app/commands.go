@@ -1185,9 +1185,17 @@ func (a *App) compressWith(ctx context.Context, keepRecent int, sessionMemory st
 	// bucket (globalBudgetChatID) — the same chatID 0 CLI
 	// subagent spawns use. A nil Budget means unbudgeted.
 	if a.Budget != nil {
-		if err := a.Budget.Check(globalBudgetChatID, projectedCompressTokens(a.Memory, keepRecent, sessionMemory)); err != nil {
+		// F28: hold the projection during the provider call;
+		// sink records actual, deferred release reconciles.
+		res, err := a.Budget.Reserve(globalBudgetChatID, projectedCompressTokens(a.Memory, keepRecent, sessionMemory))
+		if err != nil {
 			return 0, 0, 0, err
 		}
+		defer func() {
+			if err := a.Budget.ReleaseReservation(res.ID); err != nil && a.Logger != nil {
+				a.Logger.Printf("app: release budget reservation: %v", err)
+			}
+		}()
 	}
 	// Metering (F-A6-1, F-A8-1): the CLI/global /compress runs
 	// outside any turn, so its tokens never pass through
@@ -1273,14 +1281,26 @@ func (a *App) checkGlobalTurnBudget(agent *core.Agent, input string) (clear func
 	if a == nil || a.Budget == nil {
 		return clear, nil
 	}
-	if err := a.Budget.Check(globalBudgetChatID, a.projectedGlobalTurnTokens(input)); err != nil {
+	// F28: reserve the projection against the latest shared
+	// state; clear (deferred by callers, after
+	// recordGlobalTurnUsage) releases the hold, reconciling
+	// pending usage on result and cancel alike.
+	res, err := a.Budget.Reserve(globalBudgetChatID, a.projectedGlobalTurnTokens(input))
+	if err != nil {
 		return clear, err
 	}
 	if agent != nil {
 		agent.SetTurnUsageLimitCheck(func(u model.Usage) error {
-			return a.Budget.Check(globalBudgetChatID, u.TotalTokens)
+			return a.Budget.CheckExcluding(globalBudgetChatID, u.TotalTokens, res.ID)
 		})
-		clear = func() { agent.SetTurnUsageLimitCheck(nil) }
+	}
+	clear = func() {
+		if agent != nil {
+			agent.SetTurnUsageLimitCheck(nil)
+		}
+		if err := a.Budget.ReleaseReservation(res.ID); err != nil && a.Logger != nil {
+			a.Logger.Printf("app: release budget reservation: %v", err)
+		}
 	}
 	return clear, nil
 }
@@ -1792,8 +1812,18 @@ func (a *App) ExportConversation(chatID int64, title string, totalTokens, turns 
 		return "", 0, fmt.Errorf("app: export: read history: %w", err)
 	}
 	dir := filepath.Join(a.Config.DataDir, "exports")
+	// exportsave1309: MkdirAll no-ops on a planted symlink at
+	// exports, so refuse a symlinked/non-directory final
+	// component before creating anything, and re-check after
+	// MkdirAll (the dir may have appeared since the first check).
+	if err := checkExportsDir(dir, true); err != nil {
+		return "", 0, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("app: export: create exports dir: %w", err)
+	}
+	if err := checkExportsDir(dir, false); err != nil {
+		return "", 0, err
 	}
 	stamp := time.Now().Format("20060102-150405")
 	path := filepath.Join(dir, fmt.Sprintf("conversation-%d-%s.md", chatID, stamp))
@@ -1809,10 +1839,44 @@ func (a *App) ExportConversation(chatID int64, title string, totalTokens, turns 
 	for _, m := range msgs {
 		fmt.Fprintf(&b, "## %s\n\n%s\n\n", m.Role, m.Content)
 	}
-	if err := writeExportFile(path, []byte(b.String())); err != nil {
+	// exportsave1309: write through an os.Root anchored at the
+	// checked dir, so a dir swapped for a symlink after the check
+	// cannot redirect the export outside it. The direct
+	// O_NOFOLLOW write (not temp+rename) preserves statecap27
+	// semantics: a planted final-file symlink is refused, never
+	// replaced, and a regular same-name file is truncated.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", 0, fmt.Errorf("app: export: open exports dir: %w", err)
+	}
+	defer root.Close()
+	if err := writeExportFileRoot(root, filepath.Base(path), []byte(b.String())); err != nil {
 		return "", 0, fmt.Errorf("app: export: write %s: %w", path, err)
 	}
 	return path, len(msgs), nil
+}
+
+// checkExportsDir refuses a symlinked or non-directory exports dir
+// (exportsave1309): MkdirAll no-ops on a planted symlink and the
+// export write then resolves into the link target, outside the
+// data dir. Only the final component is checked — symlinked
+// ancestors (including above the data dir) keep working. An absent
+// dir is allowed only where the caller is about to create it.
+func checkExportsDir(dir string, allowAbsent bool) error {
+	info, err := os.Lstat(filepath.Clean(dir))
+	if err != nil {
+		if allowAbsent && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("app: export: stat exports dir %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("app: export: exports dir %q is a symlink; refusing to follow it", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("app: export: exports dir %q is not a directory; refusing", dir)
+	}
+	return nil
 }
 
 // writeExportFile writes data to path (0600), refusing a planted entry:
@@ -1824,7 +1888,22 @@ func (a *App) ExportConversation(chatID int64, title string, totalTokens, turns 
 // regular file is truncated and overwritten exactly as
 // os.WriteFile did.
 func writeExportFile(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	return writeExportOpened(path, data, func() (*os.File, error) {
+		return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	})
+}
+
+// writeExportFileRoot is writeExportFile contained in root
+// (exportsave1309): same flags and regular-only refusal, but the
+// name resolves inside the anchored exports dir only.
+func writeExportFileRoot(root *os.Root, name string, data []byte) error {
+	return writeExportOpened(name, data, func() (*os.File, error) {
+		return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	})
+}
+
+func writeExportOpened(path string, data []byte, open func() (*os.File, error)) error {
+	f, err := open()
 	if err != nil {
 		return err
 	}

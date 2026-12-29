@@ -32,8 +32,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,6 +91,7 @@ var parallelSafeTools = map[string]bool{
 	"geocode":         true,
 	"reverse_geocode": true,
 	"route":           true,
+	"weather":         true,
 }
 
 // parallelSafeTool reports whether name (folded) may overlap with
@@ -206,18 +210,19 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 		end := start + 1
 		if parallelSafeTool(toolCalls[start].Name) {
 			inWave := map[string]int{
-				failKey(toolCalls[start].Name, toolCalls[start].Arguments): 1,
+				waveKey1246(toolCalls[start].Name, toolCalls[start].Arguments): 1,
 			}
 			for end < len(toolCalls) && parallelSafeTool(toolCalls[end].Name) {
-				key := failKey(toolCalls[end].Name, toolCalls[end].Arguments)
+				key := waveKey1246(toolCalls[end].Name, toolCalls[end].Arguments)
 				if inWave[key] >= state.identicalAllowance(toolCalls[end].Name, toolCalls[end].Arguments) {
 					break
 				}
-				// Round 221: identical dedupable calls cap at one
+				// Round 221/r1182: identical dedupable or
+				// repeat-guard-eligible calls cap at one
 				// per wave, so a sibling repeat is decided after
 				// the first outcome is recorded and gets the stub
 				// instead of executing concurrently.
-				if dedupableTool(toolCalls[end].Name) && inWave[key] >= 1 {
+				if (dedupableTool(toolCalls[end].Name) || repeatSuccessEligible1182(toolCalls[end].Name)) && inWave[key] >= 1 {
 					break
 				}
 				inWave[key]++
@@ -301,18 +306,20 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			}
 			continue
 		}
-		// r663 weather663: an armed weather turn executes
-		// exactly one evidence call (rewritten in agent.go);
-		// every other call is stubbed before the gate, so a
-		// repeat search/fetch or detour cannot execute or
-		// re-prompt. Deduped bookkeeping, not a failure.
-		if state.wx663.armed && tc.ID != state.wx663.callID {
-			a.logf("step %d: weather663 stubbed extra call of tool %q (single evidence call only)", step, tools.BoundEchoedName(foldedName))
+		// Network gate-denial guard (networkdenial.go): after the
+		// owner declined a network tool this turn, a further
+		// network tool is a bypass attempt — refused here, before
+		// the gate (no repeat approval card) and execution, and
+		// the turn ends instead of re-sending the prompt floor
+		// per routed-around step.
+		if loopErr := state.checkNetworkDenial(tc.Name); loopErr != nil {
+			a.logf("step %d: network-denial guard stopped the turn: network tool %q requested after the owner declined %q", step, tools.BoundEchoedName(foldedName), loopErr.DeniedTool)
 			prepared[i] = &preparedToolCall{
 				tc: tc, eventName: tc.Name,
-				result:  tools.TextOnly("Weather turn: single evidence call only; this extra call was not executed. The system answers deterministically from the evidence already gathered."),
-				done:    true,
-				deduped: true,
+				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: the owner declined the network tool call %q this turn, and a denial is not routed around with another network tool. Report the denial to the owner.", tools.BoundEchoedName(foldedName), loopErr.DeniedTool)),
+				failed:      true,
+				done:        true,
+				loopRefused: true,
 			}
 			continue
 		}
@@ -347,6 +354,35 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			prepared[i] = &preparedToolCall{
 				tc: tc, eventName: tc.Name,
 				result:  tools.TextOnly(dedupStubResult(tc.Name)),
+				done:    true,
+				deduped: true,
+			}
+			continue
+		}
+		// Repeat-success guard (r1182): an eligible tool that
+		// already succeeded identically twice this task
+		// (same canonical arguments, unchanged result) is
+		// stub-steered here, before the gate and execution —
+		// no repeat approval card, no repeated side effect,
+		// no full prompt resend per loop step. First refusal
+		// is a steering stub, not a failure (deduped
+		// bookkeeping); a further unchanged request trips
+		// the typed loop error and ends the turn.
+		if stub, loopErr := state.checkRepeatSuccess1182(tc.Name, tc.Arguments); loopErr != nil {
+			a.logf("step %d: repeat-success guard stopped the turn: tool %q requested again after identical-success stub (%d identical successes)", step, tools.BoundEchoedName(foldedName), loopErr.Attempts)
+			prepared[i] = &preparedToolCall{
+				tc: tc, eventName: tc.Name,
+				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: the turn was stopped by the repeat-success guard (identical arguments succeeded %d times with an unchanged result and were requested again after a no-repeat warning). Use the result already gathered or report to the owner.", tools.BoundEchoedName(foldedName), loopErr.Attempts)),
+				failed:      true,
+				done:        true,
+				loopRefused: true,
+			}
+			continue
+		} else if stub {
+			a.logf("step %d: repeat-success guard refused identical repeat of tool %q (unchanged result, task-scoped count)", step, tools.BoundEchoedName(foldedName))
+			prepared[i] = &preparedToolCall{
+				tc: tc, eventName: tc.Name,
+				result:  tools.TextOnly(repeatSuccessStubResult1182(tc.Name)),
 				done:    true,
 				deduped: true,
 			}
@@ -433,49 +469,34 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			}
 			continue
 		}
-		// Screenshot-force (r549): on a screenshot-intent turn,
-		// shell/code own-capture attempts are refused before the
-		// gate (no bypass of the screenshot approval/sensitive
-		// union, no ceiling burn — Atlas 0dbd62b9), repeat trips;
-		// the first non-capture detour before a capture executed
-		// is refused once with an executing escape hatch (r404
-		// pattern, deduped bookkeeping).
-		if stub, loopErr := state.checkShotForce549(tc.Name, tc.Arguments); loopErr != nil {
-			a.logf("step %d: screenshot-force guard stopped the turn: own-capture via tool %q requested again after own-capture block", step, tools.BoundEchoedName(foldedName))
+		// Capture-denial anti-bypass (F18): after the owner denied
+		// a model-proposed screenshot/ground this turn, shell/code
+		// own-capture attempts are refused before the gate (no
+		// bypass of the denial or the screenshot approval/
+		// sensitive union), repeat trips. Keyed on the denied
+		// proposal, never on input words (capturedenial18.go).
+		if stub, loopErr := state.checkCaptureDenial18(tc.Name, tc.Arguments); loopErr != nil {
+			a.logf("step %d: capture-denial guard stopped the turn: own-capture via tool %q requested again after denied capture", step, tools.BoundEchoedName(foldedName))
 			prepared[i] = &preparedToolCall{
 				tc: tc, eventName: tc.Name,
-				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: the turn was stopped by the screenshot own-capture guard (shell/code screen capture requested again after the block on a screenshot task). Use the screenshot tool, or read the screenshot image already delivered and answer from it.", tools.BoundEchoedName(foldedName))),
+				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: the turn was stopped by the capture-denial guard (shell/code screen capture requested again after the owner denied a capture this turn). Do not bypass the denial; report it to the owner.", tools.BoundEchoedName(foldedName))),
 				failed:      true,
 				done:        true,
 				loopRefused: true,
 			}
 			continue
 		} else if stub {
-			a.logf("step %d: screenshot-force guard refused tool %q on screenshot task (capture-first / own-capture block)", step, tools.BoundEchoedName(foldedName))
+			a.logf("step %d: capture-denial guard refused own-capture tool %q after denied capture proposal", step, tools.BoundEchoedName(foldedName))
 			prepared[i] = &preparedToolCall{
 				tc: tc, eventName: tc.Name,
-				result:  tools.TextOnly(shotForceStubResult549(isCaptureAttempt549(tc.Name, tc.Arguments))),
+				result:  tools.TextOnly(captureDenialStub18()),
 				done:    true,
 				deduped: true,
 			}
 			continue
 		}
-		// Chain-force (r404): first plain navigate on a
-		// type/click-intent turn is refused before execution,
-		// once — the chain is the default, not steer (Atlas
-		// 4c9d442d). Stub-only bookkeeping like r400: no
-		// simple-step charge, one recovery continuation.
-		if state.checkChainForce404(tc.Name, tc.Arguments) {
-			a.logf("step %d: chain-force refused first plain navigate of tool %q (type/click task must chain in ONE call)", step, tools.BoundEchoedName(foldedName))
-			prepared[i] = &preparedToolCall{
-				tc: tc, eventName: tc.Name,
-				result:       tools.TextOnly(chainForceStubResult404()),
-				done:         true,
-				deduped:      true,
-				navDedupStub: true,
-			}
-			continue
-		}
+		// F19: a plain navigate executes as proposed; no
+		// chain-force refusal demands synthesized legs.
 		// Repeat-plain-navigate dedup (r400): the identical plain
 		// navigate already succeeded and the page is open.
 		// Refused here, before the gate (no repeat approval card)
@@ -555,7 +576,18 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		decideCtx, decideCancel := context.WithTimeout(ctx, a.timeout())
 		prepared[i] = a.prepareToolCall(decideCtx, tc)
 		decideCancel()
+		// Network gate-denial guard (networkdenial.go): fold the
+		// typed denial now, in the decision phase, so a
+		// prompter-failed network denial trips before siblings
+		// are decided/executed. An owner decline only pends:
+		// same-wave siblings keep per-call approval, and the
+		// bypass block arms below for later waves/steps.
+		state.recordNetworkDenialDecision(prepared[i])
 	}
+	// Wave decision phase complete: every sibling was prompted
+	// on its own merits, so an owner decline in this wave now
+	// arms the bypass block for later waves/steps only.
+	state.promoteNetworkDenial()
 
 	// Cancellation between decision and execution: approved calls
 	// do not run. Their slots get a cancellation result so history
@@ -624,6 +656,19 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			stats.gateDenied++
 		}
 		a.noteToolCallExecuted(foldedName)
+		// F34: a benign shell search probe (typed exit code 1
+		// from a single grep/rg-family command — no match) is
+		// an answered question, not a tool failure: it counts
+		// neither as a tool error nor toward the fail-loop /
+		// same-error guards below. Classification uses the
+		// typed ExitCode and the command argument only, never
+		// result text, so a number the command printed cannot
+		// flip the status and a missing command (127) is never
+		// conflated with a no-match (1). p.result.Failed and
+		// the model-visible text stay as the tool reported
+		// them; only counting/guard bookkeeping differs.
+		benignProbe := !p.gateDenied && isBenignShellProbeFailure(p.tc.Name, p.tc.Arguments, p.result.ExitCode)
+		effectiveFailed := p.failed && !benignProbe
 		// Typed failure counting (outcome-honesty slice 2):
 		// p.failed is set by prepare refusals, execution errors
 		// and in-band Failed results; p.gateDenied by the gate.
@@ -632,9 +677,9 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		// payload does not. A gate denial is counted in
 		// gateDenied only, never as a tool error (M-G1).
 		var toolErr error
-		if p.failed || p.gateDenied {
+		if effectiveFailed || p.gateDenied {
 			toolErr = errors.New(p.result.Text)
-			if p.failed && !p.gateDenied {
+			if effectiveFailed && !p.gateDenied {
 				stats.toolErrors++
 			}
 		}
@@ -645,33 +690,23 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		// refusal) counts toward the guard only — toolErrors
 		// above stays driven by failed/gateDenied alone.
 		if !p.loopRefused && !p.deduped {
-			state.recordOutcome(p.tc.Name, p.tc.Arguments, p.failed || p.gateDenied || p.loopCounted, p.failed || p.gateDenied, p.result.Text)
+			state.recordOutcome(p.tc.Name, p.tc.Arguments, effectiveFailed || p.gateDenied || p.loopCounted, effectiveFailed || p.gateDenied, p.result.Text)
 			// r593: fold unknown-tool outcome (typed flag,
 			// never text-sniffed) into the unknown-call breaker.
-			state.recordUnknownCall593(p.tc.Name, p.unknownTool593, p.failed, p.gateDenied, p.result.Text)
+			state.recordUnknownCall593(p.tc.Name, p.unknownTool593, effectiveFailed, p.gateDenied, p.result.Text)
 			// r594: fold schema-invalid outcome (typed flag,
 			// never text-sniffed) into the invalid-args breaker.
-			state.recordInvalidArgs594(p.tc.Name, p.invalidArgs594, p.failed, p.gateDenied, p.result.Text)
+			state.recordInvalidArgs594(p.tc.Name, p.invalidArgs594, effectiveFailed, p.gateDenied, p.result.Text)
 			// r596: fold denied outcome (typed flag, never
 			// text-sniffed) into the denied-call breaker.
-			state.recordDeniedCall596(p.tc.Name, p.denied596, p.failed, p.gateDenied, p.result.Text)
+			state.recordDeniedCall596(p.tc.Name, p.denied596, effectiveFailed, p.gateDenied, p.result.Text)
 			// r416: fold type/click leg outcome (success or gate
-			// denial = legs done/terminal) for synth completion
-			// and the reserve chain exemption.
-			state.recordChainOutcome416(p.tc.Name, p.tc.Arguments, p.failed, p.gateDenied)
-			// r623 mediafinal623: fold the media chain verdict into
-			// the deterministic final agent.go delivers before any
-			// further provider call (no repeat navigate/final 400).
-			state.recordMediaOutcome623(p.tc.Name, p.tc.Arguments, p.failed, p.gateDenied, p.result.Text)
-			// r663 weather663: fold the single evidence verdict
-			// into the deterministic Bengali final agent.go
-			// delivers before any further provider call.
-			if !p.deduped {
-				state.recordWeatherOutcome663(p.tc.Name, p.failed, p.gateDenied, p.result.Text)
-			}
-			// r549: fold capture outcome (executed ends forcing;
-			// gate denial ends forcing, own-capture block stays).
-			state.recordShotOutcome549(p.tc.Name, p.failed, p.gateDenied)
+			// denial = legs done/terminal) for the reserve
+			// chain exemption (F19: bookkeeping only).
+			state.recordChainOutcome416(p.tc.Name, p.tc.Arguments, effectiveFailed, p.gateDenied)
+			// F18: a gate-denied screenshot/ground proposal arms
+			// the own-capture anti-bypass block for this turn.
+			state.recordCaptureOutcome18(p.tc.Name, p.gateDenied)
 		}
 		// P1 aggregate budget at the append seam: the text
 		// admitted here is what every later step re-sends.
@@ -700,4 +735,120 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		stats.navDedupOnly = stats.navDedupOnly && navDedupOnly
 	}
 	return cancelErr
+}
+
+// benignShellProbeCommands are the search commands whose exit
+// code 1 means exactly "no match" (grep family and ripgrep; a
+// missing file or bad pattern is exit 2, a missing binary 127).
+// The set is deliberately narrow and fail-closed: any other
+// command exiting 1 keeps counting as a failure.
+var benignShellProbeCommands = map[string]bool{
+	"grep":  true,
+	"egrep": true,
+	"fgrep": true,
+	"rg":    true,
+}
+
+// isBenignShellProbeFailure reports whether a shell_exec result
+// is a benign search probe: typed exit code exactly 1 from a
+// single simple grep/rg-family command. It reads only the typed
+// code and the command argument — never result text — so a
+// number inside the output cannot change the classification,
+// and 127 (command missing) or 2 (search error) never match.
+// Compound commands (pipes, ;, &&, ||, redirects, subshells,
+// substitutions) fail closed: their exit code is not provably
+// the search command's no-match signal.
+func isBenignShellProbeFailure(toolName, arguments string, exitCode *int) bool {
+	if permissions.NormalizeToolName(toolName) != "shell_exec" {
+		return false
+	}
+	if exitCode == nil || *exitCode != 1 {
+		return false
+	}
+	var args struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return false
+	}
+	command := strings.TrimSpace(args.Command)
+	if command == "" || !isSingleSimpleShellCommand(command) {
+		return false
+	}
+	first := shellFirstToken(command)
+	// A quoted program name ('grep' / "grep") runs the same
+	// binary; strip one matching quote pair.
+	if len(first) >= 2 && (first[0] == '\'' || first[0] == '"') && first[len(first)-1] == first[0] {
+		first = first[1 : len(first)-1]
+	}
+	return benignShellProbeCommands[path.Base(first)]
+}
+
+// isSingleSimpleShellCommand reports whether command contains no
+// unquoted shell operator that would make its exit code belong
+// to something other than the first program: separators, pipes,
+// redirects, grouping, substitution, or a newline. Quoted text
+// (a grep pattern containing ';' or '$') is not an operator.
+func isSingleSimpleShellCommand(command string) bool {
+	var quote byte // 0, '\'', or '"'
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' && i+1 < len(command) {
+			i++ // escaped byte is literal, in or out of double quotes
+			continue
+		}
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
+			} else if c == '$' || c == '`' {
+				return false // substitution still runs inside double quotes
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ';', '&', '|', '<', '>', '(', ')', '`', '$', '\n', '\r':
+			return false
+		}
+	}
+	return quote == 0
+}
+
+// shellFirstToken returns the first whitespace-delimited token,
+// honouring quotes so a quoted program name stays one token.
+func shellFirstToken(command string) string {
+	var quote byte
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' && i+1 < len(command) {
+			i++
+			continue
+		}
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ' ', '\t':
+			return command[:i]
+		}
+	}
+	return command
 }

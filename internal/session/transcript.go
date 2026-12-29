@@ -138,6 +138,36 @@ func ValidateID(id string) bool {
 // directory, or the data dir for the CLI).
 func SessionsDir(root string) string { return filepath.Join(root, "sessions") }
 
+// refuseSymlinkSessionsDir refuses a symlinked (or non-directory)
+// sessions dir itself (sessdir1302): MkdirAll no-ops on a planted
+// link at <root>/sessions, so Open would create and append the
+// full transcript and WriteCurrent would rename current.json into
+// the target, outside the chat/data dir — the statecap23
+// O_NOFOLLOW guard covers only the final file component. Only the
+// final component is Lstat'ed; symlinked ancestors above
+// sessions/ keep working. An absent dir is not an error: Open and
+// WriteCurrent keep their create-it semantics (checked pre- and
+// post-MkdirAll, like skilldir1301). Read legs (List/ReadCurrent)
+// are untouched.
+func refuseSymlinkSessionsDir(dir string) error {
+	// defclean1314: Clean first so link/ and link/. do not skip refusal.
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("session: read sessions dir %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("session: refusing symlink directory %q: the sessions directory must be a real directory, not a symlink", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("session: refusing non-directory %q: the sessions directory must be a real directory", dir)
+	}
+	return nil
+}
+
 // maxCurrentPointerBytes caps current.json (statecap15 r263):
 // the writer emits one short session id (<64B), so 4KiB is
 // generous. Plain os.ReadFile blocked forever on a FIFO at this
@@ -174,6 +204,12 @@ func readCurrentPointerBounded(path string) ([]byte, error) {
 // ReadCurrent returns the live session id recorded in root's
 // sessions/current.json, or "" when none is recorded yet.
 func ReadCurrent(root string) (string, error) {
+	// sessread1303: refuse a symlinked sessions dir before the
+	// read, so an outside current.json cannot choose the live
+	// session id. Absent dir keeps the ("", nil) semantics below.
+	if err := refuseSymlinkSessionsDir(SessionsDir(root)); err != nil {
+		return "", err
+	}
 	data, err := readCurrentPointerBounded(filepath.Join(SessionsDir(root), currentFileName))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -195,8 +231,14 @@ func WriteCurrent(root, id string) error {
 		return fmt.Errorf("session: invalid session id %q", id)
 	}
 	dir := SessionsDir(root)
+	if err := refuseSymlinkSessionsDir(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("session: create sessions dir %q: %w", dir, err)
+	}
+	if err := refuseSymlinkSessionsDir(dir); err != nil {
+		return err
 	}
 	data, err := json.Marshal(currentPointer{SessionID: id})
 	if err != nil {
@@ -330,8 +372,14 @@ func Open(root, id string) (*Transcript, error) {
 		return nil, fmt.Errorf("session: invalid session id %q", id)
 	}
 	dir := SessionsDir(root)
+	if err := refuseSymlinkSessionsDir(dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("session: create sessions dir %q: %w", dir, err)
+	}
+	if err := refuseSymlinkSessionsDir(dir); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, id+".jsonl")
 	abs, err := filepath.Abs(path)
@@ -490,7 +538,14 @@ func readLine(r *bufio.Reader) (line []byte, overlong, terminated bool, rawLen i
 		frag, rerr := r.ReadSlice('\n')
 		rawLen += int64(len(frag))
 		if len(frag) > 0 && !overlong {
-			if len(line)+len(frag) > maxTranscriptLineBytes {
+			// The cap is on the encoded line itself; the
+			// terminating newline is framing, not content
+			// (F10: a line of exactly cap bytes is readable).
+			effective := len(line) + len(frag)
+			if frag[len(frag)-1] == '\n' {
+				effective--
+			}
+			if effective > maxTranscriptLineBytes {
 				overlong = true
 				line = nil
 			} else {
@@ -820,6 +875,14 @@ func (t *Transcript) appendLocked(r Record) error {
 		t.seq--
 		return fmt.Errorf("session: encode transcript record: %w", err)
 	}
+	// F10: the write cap matches the encoded-line read cap. A
+	// longer line would be accepted here and read back as one
+	// corrupt overlong line, so reject it whole: no bytes
+	// written, count unchanged, seq not consumed.
+	if len(data) > maxTranscriptLineBytes {
+		t.seq--
+		return fmt.Errorf("session: encoded transcript record %d bytes over %d byte cap; refusing to append", len(data), maxTranscriptLineBytes)
+	}
 	if t.needSep {
 		// Torn tail: keep the fragment its own line.
 		data = append([]byte{'\n'}, data...)
@@ -1061,6 +1124,12 @@ func migrateKey(m model.Message) string {
 // readable transcript only costs that line.
 func List(root string) ([]Info, error) {
 	dir := SessionsDir(root)
+	// sessread1303: refuse a symlinked sessions dir before
+	// ReadDir, so outside transcripts are never enumerated or
+	// scanned. Absent dir keeps the (nil, nil) semantics below.
+	if err := refuseSymlinkSessionsDir(dir); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {

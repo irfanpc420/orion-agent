@@ -202,6 +202,12 @@ func observationLoopStubResult(toolName string) string {
 // ("already failed N times") is wrong for the observation loop, whose
 // captures succeeded — they just stopped being evidence.
 func trippedGuardReason(e *FailLoopError) string {
+	if e != nil && e.NetworkGateDenial && e.DeniedTool != "" {
+		return fmt.Sprintf("the network-denial guard (the owner declined the network tool call %q this turn)", e.DeniedTool)
+	}
+	if e != nil && e.NetworkGateDenial {
+		return fmt.Sprintf("the network-denial guard (approval for tool %q could not be requested this turn)", e.Tool)
+	}
 	if e != nil && e.DesktopFailFast {
 		return "the desktop fail-fast guard (launch and browser both failed this turn; observation retries refused)"
 	}
@@ -213,6 +219,9 @@ func trippedGuardReason(e *FailLoopError) string {
 	}
 	if e != nil && e.ObservationLoop {
 		return fmt.Sprintf("the observation-loop guard (%d consecutive screenshot/ground captures returned unchanged evidence with no intervening action)", e.Attempts)
+	}
+	if e != nil && e.RepeatSuccess1182 {
+		return fmt.Sprintf("the repeat-success guard (tool %q already succeeded %d times this turn with identical arguments and an unchanged result)", e.Tool, e.Attempts)
 	}
 	return fmt.Sprintf("the fail-loop guard (tool %q already failed %d times this turn with identical arguments)", e.Tool, e.Attempts)
 }

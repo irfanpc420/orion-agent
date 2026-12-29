@@ -199,18 +199,28 @@ type CompactionStatus struct {
 // can silently drop a turn. A non-positive budget disables the
 // token leg.
 func HistoryPressure(msgs []model.Message, tokenBudget int) float64 {
-	pressure := 0.0
+	token, count := historyPressureLegs(msgs, tokenBudget)
+	if count > token {
+		return count
+	}
+	return token
+}
+
+// historyPressureLegs returns the two pressure legs separately:
+// token ratio over tokenBudget (0 when the budget is non-positive,
+// i.e. the token leg is disabled) and count ratio over
+// memory.MaxMessages. maybeAutoCompact needs them apart: the legs
+// have different remedies (sideburn1200).
+func historyPressureLegs(msgs []model.Message, tokenBudget int) (token, count float64) {
 	if tokenBudget > 0 {
 		tokens := 0
 		for _, m := range msgs {
 			tokens += messageTokens(m)
 		}
-		pressure = float64(tokens) / float64(tokenBudget)
+		token = float64(tokens) / float64(tokenBudget)
 	}
-	if n := float64(len(msgs)) / float64(memory.MaxMessages); n > pressure {
-		pressure = n
-	}
-	return pressure
+	count = float64(len(msgs)) / float64(memory.MaxMessages)
+	return token, count
 }
 
 // compactionSummariser summarises the dropped prefix into the text
@@ -243,6 +253,7 @@ type compactor struct {
 	lastCompactAt         time.Time
 	compactions           int
 	pressure              float64
+	countOnly             bool // last pressure was count-leg only (sideburn1200)
 	droppedWithoutSummary int
 	lastDroppedAt         time.Time
 }
@@ -281,9 +292,14 @@ func (a *Agent) CompactionStatus() CompactionStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return CompactionStatus{
-		Pressure:              c.pressure,
-		Warning:               c.pressure >= c.warningThreshold && c.pressure < c.threshold,
-		NeedsCompact:          c.pressure >= c.threshold,
+		Pressure: c.pressure,
+		// Count-only pressure (sideburn1200) neither warns nor
+		// needs compaction: the token leg is far below budget and
+		// the FIFO cap already bounds the count, so there is no
+		// actionable compaction to announce. Pressure itself
+		// still reports the count leg truthfully.
+		Warning:               !c.countOnly && c.pressure >= c.warningThreshold && c.pressure < c.threshold,
+		NeedsCompact:          !c.countOnly && c.pressure >= c.threshold,
 		Tripped:               c.tripped,
 		ConsecutiveFailures:   c.consecutiveFailures,
 		LastError:             c.lastErr,
@@ -353,24 +369,37 @@ func (a *Agent) recordMessage(msg model.Message) {
 	// in-flight transcript — what the provider actually sees this
 	// turn — is unaffected; only the persisted copy is stripped.
 	msg = stripImagesForStorage(msg)
+	// F30 backstop: reasoning_content is same-turn transient.
+	// Whatever a caller hands here, the persisted copy (memory
+	// store and transcript alike) never carries it — an
+	// in-memory store would otherwise hand it back next turn
+	// even though its JSON form drops it.
+	msg = msg.WithoutReasoningContent()
 	var before []model.Message
-	if all, err := a.memory.RecentMessages(0); err == nil && len(all) >= memory.MaxMessages {
+	if all, err := a.memory.RecentMessages(0); err == nil {
 		before = all
 	}
+	// F09: a memory append failure (e.g. the encoded state is
+	// over the byte cap and this turn was explicitly rejected)
+	// is handled separately from the transcript result — the
+	// transcript still records the turn below. Returning here
+	// would lose it from both stores.
 	if err := a.memory.AddMessage(msg); err != nil {
-		a.logf("memory AddMessage (%s) failed: %v", msg.Role, err)
-		return
-	}
-	if len(before) > 0 {
-		if after, err := a.memory.RecentMessages(0); err == nil && len(after) == memory.MaxMessages {
-			// The store was at (or over) its cap and is still
-			// pinned at it after the add: the oldest
-			// len(before)+1-MaxMessages turns were dropped.
-			n := len(before) + 1 - memory.MaxMessages
-			if n > len(before) {
-				n = len(before)
-			}
-			if n > 0 {
+		a.logf("memory AddMessage (%s) failed (turn still recorded in transcript): %v", msg.Role, err)
+	} else if len(before) > 0 {
+		if after, err := a.memory.RecentMessages(0); err == nil {
+			// Turns dropped by this add: the FIFO count cap
+			// or the F09 byte-cap compaction (oldest first,
+			// either way). Verify the retained slice really
+			// is the suffix of before+msg before spilling, so
+			// a concurrent store change cannot fabricate a
+			// drop.
+			n := len(before) + 1 - len(after)
+			if n > 0 && len(after) > 0 && after[len(after)-1].Role == msg.Role && after[len(after)-1].Content == msg.Content &&
+				(n >= len(before) || (after[0].Role == before[n].Role && after[0].Content == before[n].Content)) {
+				if n > len(before) {
+					n = len(before)
+				}
 				a.spillDroppedTurns(before[:n])
 			}
 		}
@@ -456,23 +485,25 @@ func truncateRunesForLog(s string, n int) string {
 }
 
 // recordSummary appends a compaction summary to the wired
-// transcript, if any. It returns the transcript error: a failed
-// summary persist aborts the compaction before anything is dropped
-// (Audit 5 F-A5-P2-1) — the transcript is the unbounded backstop,
-// and dropping the prefix while the summary never landed there
-// would silently lose it. With no transcript wired there is
-// nothing to persist and the call succeeds.
-func (a *Agent) recordSummary(summary string) error {
+// transcript, if any. It reports whether a transcript is wired
+// and the transcript error: a failed summary persist aborts the
+// compaction before anything is dropped (Audit 5 F-A5-P2-1) —
+// the transcript is the unbounded backstop, and dropping the
+// prefix while the summary never landed there would silently
+// lose it. With no transcript wired there is nothing to persist
+// and the call succeeds with wired=false, so the caller knows
+// the memory fact is the summary's only copy (F09).
+func (a *Agent) recordSummary(summary string) (bool, error) {
 	a.transcriptMu.RLock()
 	sink := a.transcript
 	a.transcriptMu.RUnlock()
 	if sink == nil {
-		return nil
+		return false, nil
 	}
 	if err := sink.AppendSummary(summary); err != nil {
-		return fmt.Errorf("core: transcript AppendSummary: %w", err)
+		return true, fmt.Errorf("core: transcript AppendSummary: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // maybeAutoCompact measures the retained history's pressure and,
@@ -491,9 +522,15 @@ func (a *Agent) recordSummary(summary string) error {
 // the next turn's compaction.
 func (a *Agent) maybeAutoCompact(ctx context.Context, all []model.Message) bool {
 	c := a.compactorOrDefault()
-	pressure := HistoryPressure(all, a.maxHistoryTokens())
+	tokenBudget := a.maxHistoryTokens()
+	tokenLeg, countLeg := historyPressureLegs(all, tokenBudget)
+	pressure := tokenLeg
+	if countLeg > pressure {
+		pressure = countLeg
+	}
 	c.mu.Lock()
 	prevPressure := c.pressure
+	prevCountOnly := c.countOnly
 	c.pressure = pressure
 	tripped := c.tripped
 	trippedAt := c.trippedAt
@@ -505,7 +542,30 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, all []model.Message) bool 
 	warningThreshold := c.warningThreshold
 	keepRecent := c.keepRecent
 	dropped := c.droppedWithoutSummary
+	// Count-only pressure (sideburn1200): the store is pinned at
+	// its FIFO count cap while the token leg sits below the
+	// warning band. Summarising here buys nothing the FIFO cap
+	// does not already do — the retained history fits the token
+	// budget comfortably — yet the trigger fired on every fresh
+	// task forever (count stays at cap, compaction cannot lower
+	// it when the summariser route returns empty), burning a
+	// ~16k-token side call before step 1 (song1198 side=12931).
+	// Skip the summariser: no failure is counted, the breaker is
+	// untouched, FIFO drops keep their existing spill accounting,
+	// and the moment the token leg reaches the warning band the
+	// normal summarise-before-drop path resumes. A non-positive
+	// budget disables the token leg, so count is the only signal
+	// and never counts as count-only.
+	countOnly := tokenBudget > 0 && countLeg >= warningThreshold && tokenLeg < warningThreshold
+	c.countOnly = countOnly
 	c.mu.Unlock()
+
+	if countOnly {
+		if !prevCountOnly {
+			a.logf("history pressure %.0f%% is count-only (token leg %.0f%% of budget); skipping auto-compaction, FIFO cap bounds the count", pressure*100, tokenLeg*100)
+		}
+		return false
+	}
 
 	if pressure >= warningThreshold && pressure < threshold {
 		a.emit(ProgressEvent{Kind: EventCompactionWarning, Step: 0})
@@ -610,17 +670,28 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, all []model.Message) bool 
 		a.noteCompactionFailure(errors.New("summary preserved nothing from the summarised turns (no shared content tokens, or below the length floor)"))
 		return false
 	}
-	// Summary-before-drop: persist the summary FIRST (fact +
-	// transcript), and only then drop the summarised prefix.
-	// Either persist failing aborts the compaction with history
-	// untouched.
-	if err := appendSummaryFact(a.memory, summary); err != nil {
-		a.noteCompactionFailure(fmt.Errorf("store summary: %w", err))
-		return false
-	}
-	if err := a.recordSummary(summary); err != nil {
+	// Summary-before-drop: persist the summary FIRST, and only
+	// then drop the summarised prefix. The two persists are
+	// handled separately (F09): the transcript goes first and
+	// its failure still aborts with history untouched (it is
+	// the backstop). A memory-fact failure after the transcript
+	// landed — e.g. the F09 byte cap rejecting memory.json —
+	// does not suppress the transcript record or the drop: the
+	// summary is durable in the transcript, and dropping the
+	// prefix is what relieves the oversize history. With no
+	// transcript wired the fact is the only copy, so its
+	// failure aborts as before.
+	wired, err := a.recordSummary(summary)
+	if err != nil {
 		a.noteCompactionFailure(err)
 		return false
+	}
+	if err := appendSummaryFact(a.memory, summary); err != nil {
+		if !wired {
+			a.noteCompactionFailure(fmt.Errorf("store summary: %w", err))
+			return false
+		}
+		a.logf("auto-compaction: summary fact store failed (summary preserved in transcript, proceeding): %v", err)
 	}
 	if err := a.memory.ReplaceMessages(kept); err != nil {
 		a.noteCompactionFailure(fmt.Errorf("drop summarised messages: %w", err))
@@ -635,6 +706,7 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, all []model.Message) bool 
 	// now — /status and the footer must not keep reporting the
 	// pre-compaction pressure (F-A5-P2-2).
 	c.pressure = HistoryPressure(kept, a.maxHistoryTokens())
+	c.countOnly = false
 	c.mu.Unlock()
 	a.emit(ProgressEvent{Kind: EventAutoCompacted, Step: 0})
 	a.logf("auto-compacted: %d messages summarised, %d kept", len(toSummarise), len(kept))

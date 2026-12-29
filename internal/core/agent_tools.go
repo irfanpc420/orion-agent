@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/irfan/orion/internal/browserargs"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/security"
@@ -94,6 +95,13 @@ type preparedToolCall struct {
 	args       json.RawMessage
 	result     tools.ToolResult
 	gateDenied bool
+	// gateDenialSource is the gate's typed decision source when
+	// gateDenied (networkdenial.go): prompt/prompt-never is an
+	// owner decline, prompt-failed means nobody was
+	// asked. gateDenialReason is the raw gate reason, for the
+	// terminal denial notice. Never sniffed from result text.
+	gateDenialSource string
+	gateDenialReason string
 	// failed is the typed tool-failure signal for turn outcome
 	// counting (tool_errors): set by prepare refusals (invalid
 	// arguments, hook block, skill/plan refusal), by an execution
@@ -210,15 +218,49 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	boundedName := tools.BoundEchoedName(tc.Name)
 	args, ok := parseToolArguments(tc)
 	if !ok {
-		a.logf("tool %q: invalid JSON arguments, feeding error back to model", boundedName)
-		prefix := fmt.Sprintf("Error: invalid arguments for tool %q: ", boundedName)
-		suffix := " is not a JSON object"
-		p.result = tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}
+		// F17: specific bounded correction, no echo of the raw
+		// arguments (they can carry sensitive values) in the
+		// result or the log. The r592 breaker bounds repeats.
+		a.logf("tool %q: proposal rejected at validation (malformed_arguments); correction returned to model", boundedName)
+		p.result = tools.ToolResult{Text: fmt.Sprintf("Error: invalid proposal for tool %q (malformed_arguments): arguments must be a JSON object. Correct the proposal and resend it with JSON-object arguments; do not repeat it unchanged.", boundedName)}
 		p.failed = true
 		p.done = true
 		return p
 	}
 	p.args = args
+	// F17 single validation seam (proposal17.go): identity,
+	// schema, browser origin and skill restriction are decided
+	// BEFORE the permission gate, so approval is only asked for
+	// a proposal that can execute exactly as proposed. A
+	// rejection is a specific correction result; the typed
+	// flags feed the existing bounded-retry breakers (r593
+	// unknown tool, r594 schema-invalid). Nothing here mutates
+	// the name or arguments the gate and execution will see.
+	if verr := a.validateProposal17(tc, args); verr != nil {
+		a.logf("tool %q: proposal rejected at validation (%s); correction returned to model", boundedName, verr.class)
+		p.unknownTool593 = verr.unknownTool
+		p.invalidArgs594 = verr.invalidArgs
+		p.failed = true
+		p.done = true
+		if verr.class == "skill_restricted" {
+			// Preserve the pre-F17 skill-refusal wording and
+			// its M-I4 friction counter; only the decision
+			// point moved, before approval.
+			if active, ok := a.activeSkillState(); ok {
+				if store := a.skillStatsStore(); store != nil {
+					a.recordSkillStat("blocked", store.RecordBlocked(active.name))
+				}
+			}
+			prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
+			suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
+			p.result = tools.ToolResult{Text: prefix + sanitiseReason("skill", verr.detail, len(prefix)+len(suffix)) + suffix}
+			return p
+		}
+		prefix := fmt.Sprintf("Error: invalid proposal for tool %q (%s): ", boundedName, verr.class)
+		suffix := ". Correct the proposal and resend it; do not repeat it unchanged."
+		p.result = tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, verr.detail, len(prefix)+len(suffix)) + suffix}
+		return p
+	}
 	// Permission/confirmation gate (P1-O2): consulted before the
 	// registry runs anything. A denial is returned as error text
 	// for the model — the loop continues, the model is told not to
@@ -243,7 +285,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		return p
 	}
 	if g := a.permissionGate(); g != nil {
-		allowed, reason, approvedCtx := g.Check(ctx, tc.Name, tc.Arguments)
+		allowed, reason, source, approvedCtx := g.CheckDetailed(ctx, tc.Name, tc.Arguments)
 		if !allowed {
 			a.logf("tool %q denied by permission gate: %s", tc.Name, reason)
 			// The typed denial signal (second return value):
@@ -255,8 +297,14 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 			// counting it here counts every real denial and
 			// nothing else.
 			prefix := fmt.Sprintf("Error: permission denied for tool %q: ", boundedName)
-			p.result = tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}
+			// Network denials name whose decision it was
+			// (networkdenial.go): a prompter failure is not an
+			// owner decline, and neither is routed around.
+			suffix := networkDenialSuffix(tc.Name, source)
+			p.result = tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix)+len(suffix)) + suffix}
 			p.gateDenied = true
+			p.gateDenialSource = source
+			p.gateDenialReason = reason
 			// r600: typed unclassified-name flag for the
 			// r593 breaker; never reason-text sniffing.
 			p.unknownTool593 = unknownGateDenial600(tc.Name)
@@ -295,11 +343,11 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// the point to check the journal. A hit returns the recorded
 	// result without executing — no gate re-decision is needed,
 	// the call already passed it once, and replay executes
-	// nothing. The occurrence index is consumed here, so a call
-	// refused below by the skill restriction (which never
-	// executes) still advances the count identically in both
-	// runs of the same call sequence (see ToolJournal).
-	if !journalExcludedTool(tc.Name) {
+	// nothing. The occurrence index is consumed here; calls
+	// refused earlier (F17 validation, gate, hooks) never reach
+	// it in either run of the same call sequence, so the count
+	// still agrees between deliveries (see ToolJournal).
+	if !journalExcludedCall(tc.Name, args) {
 		if j := a.toolJournal(); j != nil {
 			if uid := UpdateIDFromContext(ctx); uid != 0 {
 				// Scope replay to the task identity when the
@@ -335,43 +383,21 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// searches), while the reveal — which deferred tools are
 	// offered for the rest of the turn — is agent-loop state
 	// (see executeToolSearchTool in deferral.go).
-	// Skill/tool_search dispatch happens in the execution phase;
-	// every other tool is checked against the active skill and
-	// plan mode here, in the decision phase, so a restriction a
+	// Skill/tool_search dispatch happens in the execution phase.
+	// The active-skill restriction was already decided at the
+	// F17 validation seam above (before the gate); plan mode is
+	// checked here, in the decision phase, so a restriction a
 	// serial-barrier sibling just activated applies to this call.
 	if tc.Name == "skill" || tc.Name == "tool_search" {
 		return p
 	}
-	if allowed, reason := a.skillAllows(tc.Name); !allowed {
-		// Skill allowed-tool enforcement: while a skill with a tool
-		// restriction is active, any other tool is refused here — after
-		// the gate has decided, before the registry (and its schema
-		// validation) is reached — so a call planned before the skill
-		// was invoked cannot slip through, and a refused call never
-		// reaches tool code or the denylist. A refused call never
-		// executed, so it is not journalled: a re-delivered turn
-		// re-decides it (and its occurrence was already consumed
-		// above, so the sequence still agrees).
-		a.logf("tool %q blocked by active skill: %s", tc.Name, reason)
-		// M-I4 friction counter for the active skill.
-		if active, ok := a.activeSkillState(); ok {
-			if store := a.skillStatsStore(); store != nil {
-				a.recordSkillStat("blocked", store.RecordBlocked(active.name))
-			}
-		}
-		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
-		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
-		p.result = tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}
-		p.failed = true
-		p.done = true
-		return p
-	} else if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
+	if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
 		// Plan-mode enforcement: while a plan is pending approval
 		// for this chat, no mutating tool runs — the agent
 		// presents the plan and waits for the user's decision
 		// first (see internal/tools plan_mode.go). A refused call
 		// never executed, so it is not journalled: a re-delivered
-		// turn re-decides it (like the skill restriction above).
+		// turn re-decides it.
 		a.logf("tool %q blocked by plan mode: %s", tc.Name, reason)
 		prefix := fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: ", boundedName)
 		suffix := ". Wait for the plan decision, or call exit_plan_mode to abandon the plan."
@@ -397,10 +423,30 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	tc := p.tc
 	args := p.args
 	boundedName := tools.BoundEchoedName(tc.Name)
+	mutationIntent := p.journal != nil && browserMutationNeedsIntent(tc.Name, args)
+	if mutationIntent {
+		text, failed, replayed, err := p.journal.BeginBrowserEffect(p.journalTask, tc.Name, p.journalArg, p.journalOcc)
+		if err != nil {
+			a.logf("browser dispatch refused: durable intent could not be recorded for update %d: %v", p.journalUID, err)
+			p.failed, p.done = true, true
+			p.result = tools.ToolResult{Text: "Browser mutation not executed: durable intent could not be recorded. Do not retry automatically; report the blocker.", Failed: true}
+			return
+		}
+		if replayed {
+			p.failed, p.done = failed, true
+			p.result = tools.ToolResult{Text: text, Failed: failed}
+			return
+		}
+	}
 	var result string
 	var images []model.ImageContent
 	toolFailed := false
 	capHit := false
+	// exitCode carries the typed process exit code (F34) from
+	// the tool result to the prepared call, where parallel
+	// finalisation classifies it. Nil unless the tool set it.
+	var exitCode *int
+	effectUnknown := false
 	if tc.Name == "skill" {
 		var res tools.ToolResult
 		res, toolFailed = a.executeSkillTool(ctx, tc, args)
@@ -414,6 +460,11 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 		// The registry enforces the security denylist for shell tools; log
 		// denials here so they are visible in the agent log.
 		var toolErr *tools.ToolError
+		// Once the browser call has been dispatched, a tool error
+		// does not prove no effect (e.g. chain partially executes
+		// before a later denial). Keep the pending intent. Gate and
+		// hook refusals happened before the intent was recorded.
+		effectUnknown = mutationIntent
 		if errors.As(err, &toolErr) && toolErr.Kind == "unknown_tool" {
 			// r593: typed never-executed unknown-tool signal
 			// for the unknown-call breaker (unknowncall593.go).
@@ -463,12 +514,14 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 		result = res.Text
 		images = res.Images
 		capHit = res.Truncated
+		exitCode = res.ExitCode
 		// In-band failure (a failed subagent child, a screenshot
 		// the model never saw): the
 		// payload is the result, but the turn counts a tool
 		// error — outcome honesty must not depend on the
 		// payload text.
 		toolFailed = res.Failed
+		effectUnknown = mutationIntent && res.Failed
 		if res.Failed {
 			// Round 305: an in-band failure logged nothing, so
 			// errors.log had no entry and the reason was lost
@@ -498,16 +551,19 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	p.executed = true
 	p.done = true
 	p.failed = toolFailed
-	p.result = tools.ToolResult{Text: result, Images: images, Failed: toolFailed, Truncated: capHit}
+	if effectUnknown {
+		result += "\n" + unknownBrowserEffect
+	}
+	p.result = tools.ToolResult{Text: result, Images: images, Failed: toolFailed, ExitCode: exitCode, Truncated: capHit}
 	// Record the executed call durably (F-A9-1) before the result
 	// is returned to the loop: the record is on disk before the
 	// model sees the result, so a kill after this point replays
-	// instead of re-executing. A record failure is fail-open and
-	// loud: the turn proceeds, and a re-delivered turn may re-run
-	// this one call (the pre-journal behaviour).
-	if p.journal != nil {
+	// instead of re-executing. Browser mutations already have durable
+	// intent, so a completion-write failure leaves an unknown outcome.
+	// Other tools retain the advisory journal behavior.
+	if p.journal != nil && !effectUnknown {
 		if err := p.journal.RecordTask(p.journalTask, tc.Name, p.journalArg, result, p.journalOcc, p.failed); err != nil {
-			a.logf("tool %q: journal record failed for update %d: %v (a re-delivered turn may re-run this call)", tc.Name, p.journalUID, err)
+			a.logf("tool %q: journal completion record failed for update %d: %v", tc.Name, p.journalUID, err)
 		}
 	}
 }
@@ -574,6 +630,43 @@ var journalExcludedTools = map[string]bool{
 // 1, P1).
 func journalExcludedTool(name string) bool {
 	return journalExcludedTools[permissions.NormalizeToolName(name)]
+}
+
+// Browser observations are tied to the current tab/document. After a
+// restart the journal may still hold a successful verification or old
+// selectors, but neither describes the current browser. Refresh these
+// read-only actions; leave mutating actions in the journal to suppress
+// identical repeated effects.
+func journalExcludedCall(name string, args json.RawMessage) bool {
+	if journalExcludedTool(name) {
+		return true
+	}
+	if permissions.NormalizeToolName(name) != "browser" {
+		return false
+	}
+	a, err := browserargs.Parse(args)
+	if err != nil {
+		return false
+	}
+	return a.Action == "snapshot" || a.Action == "verify"
+}
+
+// Browser actions that may change the session or external state use a
+// durable dispatch intent. Public extraction and current observations
+// retain their existing behavior; invalid args cannot dispatch.
+func browserMutationNeedsIntent(name string, args json.RawMessage) bool {
+	if permissions.NormalizeToolName(name) != "browser" {
+		return false
+	}
+	a, err := browserargs.Parse(args)
+	if err != nil {
+		return false
+	}
+	switch a.Action {
+	case "auto", "navigate", "click", "type", "scroll", "accept_dialog", "enter_code", "chain":
+		return true
+	}
+	return false
 }
 
 // postToolHooks runs the PostToolUse hooks for a completed tool call
