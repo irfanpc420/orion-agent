@@ -848,39 +848,39 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				servingModel = modelName
 			}
 			stats = &core.TurnStats{
-				Provider:           servingProvider,
-				Model:              servingModel,
-				Tokens:             ev.Usage.TotalTokens,
-				PromptTokens:       ev.Usage.PromptTokens,
-				CompletionTokens:   ev.Usage.CompletionTokens,
-				SubagentTokens:     ev.SubagentTokens,
-				SideTokens:         ev.SideTokens,
-				CacheHitTokens:     ev.Usage.CacheHit(),
-				CacheReported:      ev.Usage.CacheReported,
-				CachePromptTokens:  ev.Usage.CachePrompt(),
-				Steps:              ev.Step,
-				Duration:           ev.Duration,
-				MemoriesUsed:       ev.MemoriesUsed,
-				ToolCalls:          ev.ToolCalls,
-				GateDeniedCalls:    ev.GateDeniedCalls,
-				ToolErrors:         ev.ToolErrors,
-				FallbackHops:       ev.FallbackHops,
-				ProviderUsage:      ev.ProviderUsage,
-				ServingUsage:       ev.ServingUsage,
-				ServingModels:      ev.ServingModels,
-				UsageSource:        ev.UsageSource,
-				EstimatedTokens:    ev.EstimatedTokens,
-				UsageDelta:         ev.UsageDelta,
-				EstPromptTokens:    ev.EstPromptTokens,
-				SoftStepBudget:     ev.SoftStepBudget,
-				HistoryTokens:      ev.HistoryTokens,
-				RecallItems:        ev.RecallItems,
-				RevealedTools:      ev.RevealedTools,
-				ToolResultBytes:    ev.ToolResultBytes,
-				ToolResultMaxBytes: ev.ToolResultMaxBytes,
-				ToolCapHits:        ev.ToolCapHits,
-				ToolBytesSaved:     ev.ToolBytesSaved,
-				FirstCall:          ev.FirstCall,
+				Provider:                 servingProvider,
+				Model:                    servingModel,
+				Tokens:                   ev.Usage.TotalTokens,
+				PromptTokens:             ev.Usage.PromptTokens,
+				CompletionTokens:         ev.Usage.CompletionTokens,
+				SubagentTokens:           ev.SubagentTokens,
+				SideTokens:               ev.SideTokens,
+				CacheHitTokens:           ev.Usage.CacheHit(),
+				CacheReported:            ev.Usage.CacheReported,
+				CacheCoveredPromptTokens: ev.Usage.CoveredPrompt(),
+				Steps:                    ev.Step,
+				Duration:                 ev.Duration,
+				MemoriesUsed:             ev.MemoriesUsed,
+				ToolCalls:                ev.ToolCalls,
+				GateDeniedCalls:          ev.GateDeniedCalls,
+				ToolErrors:               ev.ToolErrors,
+				FallbackHops:             ev.FallbackHops,
+				ProviderUsage:            ev.ProviderUsage,
+				ServingUsage:             ev.ServingUsage,
+				ServingModels:            ev.ServingModels,
+				UsageSource:              ev.UsageSource,
+				EstimatedTokens:          ev.EstimatedTokens,
+				UsageDelta:               ev.UsageDelta,
+				EstPromptTokens:          ev.EstPromptTokens,
+				SoftStepBudget:           ev.SoftStepBudget,
+				HistoryTokens:            ev.HistoryTokens,
+				RecallItems:              ev.RecallItems,
+				RevealedTools:            ev.RevealedTools,
+				ToolResultBytes:          ev.ToolResultBytes,
+				ToolResultMaxBytes:       ev.ToolResultMaxBytes,
+				ToolCapHits:              ev.ToolCapHits,
+				ToolBytesSaved:           ev.ToolBytesSaved,
+				FirstCall:                ev.FirstCall,
 			}
 		}
 		if emit != nil {
@@ -1114,7 +1114,7 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	// never present-but-zero. fc_model is provider-reported only;
 	// empty renders unreported, never the configured name.
 	// Whitespace collapses to '_' so the line stays one kv line.
-	fcTags := ""
+	fcTags := fmt.Sprintf(" cache_covered=%d", stats.CacheCoveredPromptTokens)
 	if stats.FirstCall.Present {
 		fcCacheReported := 0
 		if stats.FirstCall.CacheReported {
@@ -1128,17 +1128,12 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 		if fcProvider == "" {
 			fcProvider = "unreported"
 		}
-		fcTags = fmt.Sprintf(" fc_prompt=%d fc_cached=%d fc_cache_reported=%d fc_hist_tok=%d fc_provider=%s fc_model=%s",
+		fcTags += fmt.Sprintf(" fc_prompt=%d fc_cached=%d fc_cache_reported=%d fc_hist_tok=%d fc_provider=%s fc_model=%s",
 			stats.FirstCall.PromptTokens, stats.FirstCall.CacheHitTokens, fcCacheReported,
 			stats.FirstCall.HistoryTokens, fcProvider, fcModel)
 	}
-	// Legacy hand-built stats with a reported split imply full coverage.
-	covered := stats.CachePromptTokens
-	if stats.CacheReported && covered == 0 {
-		covered = stats.PromptTokens
-	}
-	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d cache_prompt=%d%s hist_tok=%d recall=%d revealed=%d tool_bytes=%d tool_max=%d cap_hits=%d bytes_saved=%d%s",
-		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported, covered, planTags, stats.HistoryTokens, stats.RecallItems, stats.RevealedTools, stats.ToolResultBytes, stats.ToolResultMaxBytes, stats.ToolCapHits, stats.ToolBytesSaved, fcTags)
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d%s hist_tok=%d recall=%d revealed=%d tool_bytes=%d tool_max=%d cap_hits=%d bytes_saved=%d%s",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported, planTags, stats.HistoryTokens, stats.RecallItems, stats.RevealedTools, stats.ToolResultBytes, stats.ToolResultMaxBytes, stats.ToolCapHits, stats.ToolBytesSaved, fcTags)
 }
 
 // logTurnRefused writes the M-G1 record for a turn that never ran

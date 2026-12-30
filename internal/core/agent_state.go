@@ -53,9 +53,6 @@ func saturatingAdd(a, b int) int {
 // accumulator guarantee it); u may hold anything a provider
 // reported.
 func addUsageSaturating(u *model.Usage, o model.Usage) {
-	if u.CacheReported || o.CacheReported {
-		u.UnreportedPromptTokens = saturatingAdd(u.UnknownPrompt(), o.UnknownPrompt())
-	}
 	u.PromptTokens = saturatingAdd(u.PromptTokens, o.PromptTokens)
 	u.CompletionTokens = saturatingAdd(u.CompletionTokens, o.CompletionTokens)
 	u.TotalTokens = saturatingAdd(u.TotalTokens, o.TotalTokens)
@@ -63,6 +60,7 @@ func addUsageSaturating(u *model.Usage, o model.Usage) {
 	u.PromptCacheMissTokens = saturatingAdd(u.PromptCacheMissTokens, o.PromptCacheMissTokens)
 	if o.CacheReported {
 		u.CacheReported = true
+		u.CacheCoveredPromptTokens = saturatingAdd(u.CacheCoveredPromptTokens, o.CoveredPrompt())
 	}
 	u.EstimatedTokens = saturatingAdd(u.EstimatedTokens, o.EstimatedTokens)
 	u.Source = model.CombineUsageSource(u.Source, o.Source)
@@ -83,6 +81,7 @@ func sanitiseSideUsage(u model.Usage) model.Usage {
 	u.PromptTokens = clamp(u.PromptTokens)
 	u.CompletionTokens = clamp(u.CompletionTokens)
 	u.PromptCacheHitTokens = clamp(u.PromptCacheHitTokens)
+	u.CacheCoveredPromptTokens = clamp(u.CacheCoveredPromptTokens)
 	u.PromptCacheMissTokens = clamp(u.PromptCacheMissTokens)
 	u.EstimatedTokens = clamp(u.EstimatedTokens)
 	if u.TotalTokens <= 0 {

@@ -337,8 +337,9 @@ func Aggregate(turns []failstats.TurnRecord) Report {
 		case t.HasCacheReported && t.CacheReported:
 			pa.stat.CacheReportedTurns++
 			covered := t.Prompt
-			if t.HasCachePrompt {
-				covered = t.CachePrompt
+			if t.HasCacheCovered {
+				covered = min(t.Prompt, max(0, t.CacheCovered))
+				cached = min(cached, covered)
 			}
 			pa.reportedPrompt += covered
 			pa.stat.CachePromptTokens += covered
