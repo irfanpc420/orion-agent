@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-5%2C863-22D3EE?style=for-the-badge" alt="5,863 tests">
+  <img src="https://img.shields.io/badge/tests-5%2C865-22D3EE?style=for-the-badge" alt="5,865 tests">
   <img src="https://img.shields.io/badge/packages-42%2F43-3B82F6?style=for-the-badge" alt="42/43 packages">
   <a href="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml"><img src="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
@@ -73,6 +73,10 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 </tr>
 </table>
 
+## Windows x64 preview
+
+[Build and use the Windows preview](docs/windows.md) for native chat, interactive web requests and a local JSON Lines worker. Linux remains the full desktop and daemon target.
+
 ## Orion Live for Linux
 
 Watch Orion browse in a temporary Chromium session, take over to complete a private step, then return control. The optional [Orion Live add-on](addons/orion-live/README.md) connects through Orion’s sandboxed MCP adapter. Firefox uses a separate session. The add-on is disabled until you install it.
@@ -122,7 +126,7 @@ execution") and [docs/security.md](docs/security.md).
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 5,863 total · 42/43 packages |
+| **Tests** | 5,865 total · 42/43 packages |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -130,7 +134,7 @@ execution") and [docs/security.md](docs/security.md).
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (5,863 tests total — 5,858 pass, 0 fail, 5 skip in the reference environment; 42/43 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (5,865 tests total — 5,860 pass, 0 fail, 5 skip in the reference environment; 42/43 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -150,7 +154,7 @@ execution") and [docs/security.md](docs/security.md).
 
 ## Tests
 
-42/43 packages, 5,863 tests total (5,858 passing, 0 failing, 5 skipped in the reference environment).
+42/43 packages, 5,865 tests total (5,860 passing, 0 failing, 5 skipped in the reference environment).
 The reference environment is the CI shape: ubuntu-latest, Go taken
 from `go.mod`, `TMPDIR=/tmp`, `DISPLAY`/`WAYLAND_DISPLAY` unset. The
 pass/skip split varies by host (extra tests skip where optional
