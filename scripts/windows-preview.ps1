@@ -31,9 +31,10 @@ try {
         Invoke-OrionGo test -count=1 -timeout 3m ./internal/filelock ./internal/launchargs ./internal/winhost
     }
     [IO.Directory]::CreateDirectory($destination) | Out-Null
+    $vcs = if (Test-Path -LiteralPath '.git') { 'auto' } else { 'false' }
     foreach ($tool in 'orion', 'oriond') {
         $binary = Join-Path $destination "$tool.exe"
-        Invoke-OrionGo build -trimpath -ldflags '-s -w' -o $binary "./cmd/$tool"
+        Invoke-OrionGo build "-buildvcs=$vcs" -trimpath -ldflags '-s -w' -o $binary "./cmd/$tool"
         & $binary version
         if ($LASTEXITCODE -ne 0) { throw "$tool version failed" }
         $report = & $binary doctor

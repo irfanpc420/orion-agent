@@ -52,8 +52,12 @@ bin="$src/bin/quick-linux-$arch"
     fi
     mkdir -p "$bin"
     echo 'Building Orion CLI, daemon and seccomp helper...'
-    go build -trimpath -ldflags '-s -w' -o "$bin/" ./cmd/orion ./cmd/oriond
-    go build -trimpath -ldflags '-s -w' -o "$bin/orion-seccomp" ./internal/sandbox/cmd/launcher
+    # A source archive can live below an unrelated or inaccessible .git.
+    # Only a checkout of Orion itself may contribute VCS metadata.
+    vcs=false
+    if [[ -e .git ]]; then vcs=auto; fi
+    go build -buildvcs="$vcs" -trimpath -ldflags '-s -w' -o "$bin/" ./cmd/orion ./cmd/oriond
+    go build -buildvcs="$vcs" -trimpath -ldflags '-s -w' -o "$bin/orion-seccomp" ./internal/sandbox/cmd/launcher
     for name in orion oriond orion-seccomp; do
         report=$("$bin/$name" version)
         [[ $report == "$name "* ]] || die "Invalid $name build."
