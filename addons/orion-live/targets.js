@@ -43,7 +43,9 @@
   }
   function identity(el) {
     return JSON.stringify([kind(el), caption(el), el.id, el.name, el.type, el.href,
-      el.form?.action, el.form?.id, el.getAttribute("autocomplete"), el.getAttribute("data-id"),
+      el.form?.action, el.form?.id, el.formAction, el.formTarget, el.formMethod, el.target,
+      el.tagName === "BUTTON" ? el.value : null, el.maxLength,
+      el.tagName === "SELECT" ? Array.from(el.options, o => [o.label, o.value, o.matches(":disabled")]) : null, el.getAttribute("autocomplete"), el.getAttribute("data-id"),
       el.closest('[data-id]')?.getAttribute('data-id'), el.closest('fieldset')?.querySelector('legend')?.innerText,
       el.checked, el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.disabled,
       el.getAttribute('aria-disabled'), el.readOnly, context(el)]);
@@ -155,22 +157,42 @@
       fail("covered");
     return [x,y];
   }
-  async function act({op, args}) {
+  // Only preparation may suspend. A backgrounded tab or a cancelled
+  // Playwright evaluation must never leave a future click/write scheduled.
+  let prepared;
+  async function prepare(args) {
     const row = refs.get(args.ref);
     const el = guard(row, args.name);
-    const realm = el.ownerDocument.defaultView;
     el.scrollIntoView({behavior:"instant", block:"center", inline:"nearest"});
-    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const frame = () => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("unstable")), 1200);
+      requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+    });
     await frame();
     const a = hit(el);
     await frame();
     const b = hit(guard(row, args.name));
     if (Math.hypot(a[0]-b[0],a[1]-b[1]) > 0.5) fail("moving");
+    prepared = {row, point:b};
+  }
+  function act({op, args}) {
+    const ready = prepared;
+    prepared = null;
+    const row = refs.get(args.ref);
+    if (!ready || ready.row !== row) fail("stale");
+    const el = guard(row, args.name);
+    const realm = el.ownerDocument.defaultView;
+    const stableHit = () => {
+      const point = hit(guard(row, args.name));
+      if (Math.hypot(ready.point[0]-point[0],ready.point[1]-point[1]) > 0.5) fail("moving");
+      return point;
+    };
+    const b = stableHit();
     // Invoke the checked node in this same JS turn. No global mouse coordinates,
     // focus-relative keystrokes or fallback activation if a site ignores it.
     if (op === "click") {
       el.focus({preventScroll:true});
-      hit(guard(row, args.name));
+      stableHit();
       if (args.pointer) {
         // Optional DOM events for widgets that require pointerdown. Never
         // fall back to a second click or use a coordinate after mutation.
@@ -178,12 +200,12 @@
           if (!el.dispatchEvent(new realm.PointerEvent(phase, {
             bubbles:true, composed:true, cancelable:true, pointerType:"mouse",
             clientX:b[0], clientY:b[1], buttons:phase === "pointerdown" ? 1 : 0
-          }))) return {dispatched:true, verify:"Pointer event cancelled. Inspect before continuing."};
-          hit(guard(row, args.name));
+          }))) return {dispatched:true, verified:false, cancelled:true, verify:"Pointer event cancelled. Inspect before continuing."};
+          stableHit();
         }
       }
       realm.HTMLElement.prototype.click.call(el);
-      return {dispatched:true, verify:"Use look to verify the outcome before continuing."};
+      return {dispatched:true, verified:false, verify:"Use look to verify the outcome before continuing."};
     }
     if (op === "select") {
       if (!(el instanceof realm.HTMLSelectElement) || el.multiple) fail("wrong_type");
@@ -202,7 +224,8 @@
       if (args.keyboard && (args.text.length > 80 || /[\x00-\x1f\x7f]/.test(args.text))) fail("invalid_length");
       const proto = el.tagName === "INPUT" ? realm.HTMLInputElement.prototype : realm.HTMLTextAreaElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
-      const focused = () => el.getRootNode().activeElement === el;
+      const focused = () => el.getRootNode().activeElement === el &&
+        row.path.every(host => host.getRootNode().activeElement === host);
       let value = args.append ? el.value : "";
       for (const text of (args.keyboard ? Array.from(args.text) : [args.text])) {
         if (!focused()) fail("focus");
@@ -210,6 +233,8 @@
         if (args.keyboard && !el.dispatchEvent(new realm.KeyboardEvent("keydown",
             {key:text, bubbles:true, composed:true, cancelable:true}))) fail("focus");
         if (!focused()) fail("focus");
+        // keydown can replace or repurpose a still-focused input.
+        if (args.keyboard) hit(guard(row, args.name));
         const ev = new realm.InputEvent("beforeinput", {bubbles:true, cancelable:true, inputType:"insertText", data:text});
         if (!el.dispatchEvent(ev) || !focused()) fail("focus");
         hit(guard(row, args.name));
@@ -218,13 +243,16 @@
         row.value = el.value;
         el.dispatchEvent(new realm.InputEvent("input",
           {bubbles:true, composed:true, inputType:"insertText", data:text}));
-        if (args.keyboard && focused() && el.isConnected)
+        if (args.keyboard) {
+          if (!focused()) fail("focus");
+          hit(guard(row, args.name));
           el.dispatchEvent(new realm.KeyboardEvent("keyup", {key:text, bubbles:true, composed:true}));
+        }
       }
       expected = () => el.value === next.replace(/\r\n?/g,"\n");
     }
     if (op === "select") el.dispatchEvent(new realm.Event("input",{bubbles:true}));
-    if (el.isConnected) el.dispatchEvent(new realm.Event("change",{bubbles:true}));
+    if (verify(args.ref)) el.dispatchEvent(new realm.Event("change",{bubbles:true}));
     return {dispatched:true};
   }
   function verify(ref) {
@@ -232,5 +260,5 @@
     return !!(row && attached(row) && row.el.isConnected && row.parent === row.el.parentNode &&
               identity(row.el) === row.signature && location.href === locationAtRead && expected?.());
   }
-  return {view, act, verify};
+  return {view, prepare, act, verify};
 }

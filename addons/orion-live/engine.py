@@ -103,6 +103,7 @@ class Live:
             await ws.close()
 
     async def start(self, pw, chromium=None, visible=False):
+        self.mode = "visible" if visible else "headless"
         self.browser = await pw.chromium.launch(executable_path=chromium, headless=not visible,
                                                 chromium_sandbox=True,
                                                 args=["--disable-background-networking"])
@@ -133,7 +134,8 @@ class Live:
 
     def status(self):
         return {"control": "owner" if self.owner else "orion",
-                "connected": self.browser.is_connected()}
+                "connected": self.browser.is_connected(), "mode": self.mode,
+                "tab": self.active, "epoch": self.epoch}
 
     def tab_list(self):
         return [{"tab": k, "origin": origin(p.url) or "blank", "active": k == self.active}
@@ -179,13 +181,17 @@ class Live:
         view = await handle.evaluate("s => s.view")
         if version != self.epoch:
             raise ValueError("Tab changed. Take another look.")
-        return view
+        return {**view, "tab": self.active, "epoch": version}
 
-    async def wait_visible(self, page, text):
+    @staticmethod
+    def visible_text(page, text, exact=False):
+        return page.get_by_text(text, exact=exact).filter(visible=True).first
+
+    async def wait_visible(self, page, text, *, exact=False):
         # Wake immediately on navigation or owner takeover. A hidden match
         # must not mask a later visible match.
         changed, tab = self.changed, self.active
-        visible = page.get_by_text(text, exact=False).filter(visible=True).first
+        visible = self.visible_text(page, text, exact)
         watch = asyncio.create_task(visible.wait_for(state="visible", timeout=5000))
         interrupted = asyncio.create_task(changed.wait())
         try:
@@ -202,6 +208,8 @@ class Live:
     async def dispatch(self, name, args):
         if name == "status":
             return self.status()
+        if args.get("require_mode", self.mode) != self.mode:
+            raise ValueError(f"Mode mismatch. Browser is {self.mode}. Stop and check status.")
         if self.owner:
             raise ValueError("Owner has control. Wait for the owner to resume in the viewer.")
         if name == "look":
@@ -243,7 +251,24 @@ class Live:
         self.invalidate()
         version = self.epoch
         try:
+            # A Playwright timeout cannot cancel a pending JS promise.
+            # Let only non-writing preflight suspend inside the page.
+            target = {"ref": args["ref"], "name": args["name"]}
+            await handle.evaluate("(s, target) => s.prepare(target)", target)
+            evidence = args.get("expect_text")
+            if evidence and await self.visible_text(page, evidence, exact=True).is_visible():
+                raise ValueError("Evidence already visible. No click dispatched. Inspect the page.")
+            if self.epoch != version or self.page is not page or self.taking or self.owner:
+                raise ValueError("Context changed before dispatch. No action sent.")
             result = await handle.evaluate("(s, action) => s.act(action)", {"op": name, "args": args})
+            if name == "click" and evidence and not result.get("cancelled"):
+                if self.epoch != version or self.page is not page or self.taking:
+                    raise ValueError("Page changed after click. Inspect the active tab. Do not repeat.")
+                try:
+                    await self.wait_visible(page, evidence, exact=True)
+                except (ValueError, BrowserError):
+                    raise ValueError("Click dispatched. Outcome unverified. Inspect before any retry.") from None
+                result = {"dispatched": True, "verified": True, "scope": "newly visible text only"}
             if name in ("type", "select"):
                 for delay in (0.1, 0.3, 0.5):
                     await asyncio.sleep(delay)
@@ -255,7 +280,7 @@ class Live:
                 result["scope"] = "field readback only, verify the page outcome separately"
             if page is not self.page or self.taking:
                 raise ValueError("Context changed after dispatch. Inspect before any retry.")
-            return result
+            return {**result, "tab": self.active, "epoch": self.epoch}
         finally:
             await self.clear()
 
@@ -274,7 +299,7 @@ class Live:
             except BrowserError as exc:
                 # Never send page content, browser logs or submitted values in errors.
                 msg = str(exc).splitlines()[0]
-                match = re.search(r"Error: (changed|ambiguous|stale|moving|covered|focus|wrong_type|invalid_choice|invalid_length)$", msg)
+                match = re.search(r"Error: (changed|ambiguous|stale|moving|unstable|covered|focus|wrong_type|invalid_choice|invalid_length)$", msg)
                 if args.get("keyboard") or args.get("pointer"):
                     raise ValueError("Partial input possible. Check the active tab before any retry.") from None
                 if match:

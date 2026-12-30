@@ -197,11 +197,21 @@ async def transport_test(case, live, pw):
             print("PASS one-click demo with owner handoff")
             await ui.get_by_text("Allow Orion",exact=True).click()
             await ui.get_by_text("Take control",exact=True).wait_for()
-            case.assertEqual((await call("status"))["control"],"orion")
-            case.assertTrue((await call("type",**await control("Display name"),text="Irfan বাংলা"))["verified"])
+            mode = "visible" if os.getenv("LIVE_VISIBLE") == "1" else "headless"
+            status = await call("status")
+            case.assertEqual(status["control"], "orion")
+            case.assertEqual(status["mode"], mode)
+            case.assertIn("Desktop" if mode == "visible" else "Headless", await ui.locator("#mode").inner_text())
+            other = "visible" if mode == "headless" else "headless"
+            case.assertIn("Mode mismatch", (await call("look", require_mode=other))["error"])
+            await call("open", url=DEMO + "/", require_mode=mode)
+            case.assertTrue((await call("type",**await control("Display name"),text="Irfan বাংলা",
+                                       require_mode=mode))["verified"])
             case.assertTrue((await call("type",**await control("Contact email"),text="test@example.org"))["verified"])
             case.assertTrue((await call("select",**await control("Session"),label="Afternoon"))["verified"])
-            case.assertTrue((await call("click",**await control("Review details")))["dispatched"])
+            clicked = await call("click", **await control("Review details"), require_mode=mode,
+                                 expect_text="Ready for review · Afternoon")
+            case.assertTrue(clicked["dispatched"] and clicked["verified"])
             case.assertTrue((await call("wait_text",text="Ready for review"))["visible"])
             await ui.wait_for_timeout(750)
             await ui.wait_for_selector("#screen:visible")

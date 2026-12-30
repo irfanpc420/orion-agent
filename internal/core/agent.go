@@ -953,16 +953,25 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	}
 	// Keep the optional Live adapter isolated. Other turns use the
 	// upstream discovery path without the retired first-action steers.
-	liveRoute := liveRequested(input)
-	// Plain extraction remains available when the optional server is absent.
-	if _, installed := a.tools.Get("mcp__live__status"); !installed && !containsAny379(strings.ToLower(input), "live browser", "live browsing", "orion live", "mcp__live__", "লাইভ ব্রাউজ") {
-		liveRoute = false
-	}
+	_, liveInstalled := a.tools.Get("mcp__live__status")
+	browsing := browserIntent(input, liveInstalled)
+	ctx = context.WithValue(ctx, browserTurnKey{}, browsing)
+	liveRoute := browsing.live
 	detfinalSimpleOK459 := !chainIntent459(input)
 	if liveRoute {
 		ctx = lockLiveRoute(ctx)
-		messages = append(messages, model.Message{Role: "system", Content: liveInstructions})
+		instructions := liveInstructions
+		if browsing.mode != "" {
+			instructions += " Required mode: " + browsing.mode + ". Stop on missing or different mode."
+		}
+		if !liveInstalled {
+			instructions += " Orion Live is unavailable. Report this to the user."
+		}
+		messages = append(messages, model.Message{Role: "system", Content: instructions})
 	} else {
+		if browsing.extractOnly {
+			messages = append(messages, model.Message{Role: "system", Content: "Only browser.extract is available for this headless request. Report interactive actions as unavailable."})
+		}
 		turnState.cf.armed = chainForceIntent404(input)
 		turnState.cf.secretTurn439 = chainSecretRefuse423(input, "", "")
 	}
@@ -1433,6 +1442,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			stableTools = len(toolDefs)
 		} else {
 			toolDefs, stableTools = a.toolDefinitionsWithStable()
+			toolDefs, stableTools = browsing.filter(toolDefs, stableTools)
 		}
 		if directPending1341 {
 			// greet1341: the direct step offers no tools at
@@ -1974,7 +1984,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// Synthesise stable IDs here, centrally, so every provider
 		// is covered even if it forgets to set one.
 		toolCalls := append([]model.ToolCall(nil), resp.Message.ToolCalls...)
-		if !liveRoute {
+		if !liveRoute && !browsing.blockLive {
 			for _, tc := range toolCalls {
 				if isLiveAction(tc.Name) {
 					if _, ok := a.tools.Get(tc.Name); ok {

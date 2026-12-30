@@ -1,6 +1,16 @@
 # Browser verification
 
-## Existing Orion behavior
+## Routing and task recovery
+
+Run these from the repository root. They use a fake provider and temporary on-disk journals. The crash test exits a child process after a fixture click and reopens the journal before retrying with a new ref and a different tool.
+
+```sh
+go test -count=1 -race ./internal/core -run 'Test(LiveRoutingAndDiscovery|JournalRefreshesBrowserObservations|BrowserMutationJournalSurvivesCrashBeforeResult)'
+```
+
+The browser suite below runs against Chromium in both modes. It covers owner takeover during animation frames, option values reused under the same label, an input repurposed on keydown, a stale success message and a negative message containing the requested word. The transport test checks mode mismatch and a newly visible exact message through the installed stdio adapter.
+
+## Historical investigation of the native browser
 
 Reviewed the browser tool source in [irfanpc420/orion-agent at 3fa74e0](https://github.com/irfanpc420/orion-agent/tree/3fa74e0cdde1cbf89ed07fb281c36abc5b6c9a6a/internal/tools) and compared the target logic with [irfan420x/orion-agent at c3f9687](https://github.com/irfan420x/orion-agent/tree/c3f968728974b57724e5c5f56f53acc422c8f4d1/internal/tools).
 

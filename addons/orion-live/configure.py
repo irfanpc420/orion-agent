@@ -107,7 +107,10 @@ def upgrade(root):
     if old == current:
         print("Adapter already current.")
         return
-    if hashlib.sha256(old).hexdigest() != "b17bd5bf054496ad54286825ad20de4b899bc6b04fb4089a95777fc9bfd27cb2":
+    if hashlib.sha256(old).hexdigest() not in {
+        "b17bd5bf054496ad54286825ad20de4b899bc6b04fb4089a95777fc9bfd27cb2",
+        "68a37ece1058b355db049761c400559f5090cc251dd3a0d9dec560ec9e2c642d",
+    }:
         raise ValueError("Locally modified or unknown adapter preserved. Review it before upgrading.")
     atomic(root / ("orion_live.py.pre-upgrade-" + secrets.token_hex(6)), old)
     atomic(target, current)

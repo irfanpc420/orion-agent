@@ -24,7 +24,8 @@ function render(s){
   $("control").classList.toggle("take",!manual);
   $("control").disabled=!!(s.playing && manual);
   $("activity").textContent=s.action+(s.busy?"…":"");
-  $("mode").textContent=(s.demo?"Local demo":"Private session")+"   /   "+s.tabs.length+" tab"+(s.tabs.length===1?"":"s");
+  const mode = s.mode === "visible" ? "Desktop" : "Headless";
+  $("mode").textContent=(s.demo?"Local demo":"Private session")+"   /   "+mode+"   /   "+s.tabs.length+" tab"+(s.tabs.length===1?"":"s");
   screenView.classList.toggle("manual",manual);
   $("hint").textContent=manual?"Click into the live page to type, paste or scroll. Orion cannot read the page while you have control.":"Take control before entering private details. Wait for the control indicator to change.";
   $("blocked").textContent=s.blocked.length?"Blocked origins · "+s.blocked.join("  "):"";

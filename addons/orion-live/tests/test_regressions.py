@@ -80,3 +80,74 @@ class LiveRegressions(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Context changed"):
             await pending
         self.assertTrue(self.live.owner)
+
+    async def test_reused_option_and_button(self):
+        await self.page.set_content("""
+            <select aria-label="City" onchange="window.changed=true">
+              <option value="a">A</option><option value="b">B</option>
+            </select><button value="one" onclick="window.hit=true">Details</button>""")
+        choice = await self.target("City")
+        await self.page.evaluate("document.querySelectorAll('option')[1].value='wrong'")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            await self.agent("select", {**choice, "label": "B"})
+        self.assertFalse(await self.page.evaluate("window.changed"))
+        button = await self.target("Details")
+        await self.page.evaluate("document.querySelector('button').value='two'")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            await self.agent("click", button)
+        self.assertFalse(await self.page.evaluate("window.hit"))
+
+    async def test_keydown_repurposes_input(self):
+        await self.page.set_content("""<input name="Search" onkeydown="this.type='password'"
+            onbeforeinput="window.received=true">""")
+        with self.assertRaises(ValueError):
+            await self.agent("type", {**await self.target("Search"), "text":"a", "keyboard":True})
+        self.assertFalse(await self.page.evaluate("window.received"))
+        self.assertEqual(await self.page.locator("input").input_value(), "")
+
+    async def test_take_during_preflight(self):
+        await self.page.set_content("""<button onclick="window.hits++">Next</button>
+            <script>window.hits=0; window.requestAnimationFrame = f => {
+                window.preparing=true; return setTimeout(f, 180);
+            }</script>""")
+        action = asyncio.create_task(self.agent("click", await self.target("Next")))
+        await self.page.wait_for_function("window.preparing", polling=10)
+        await self.live.human({"op":"take"})
+        with self.assertRaises(ValueError):
+            await action
+        await asyncio.sleep(0.45)
+        self.assertEqual(await self.page.evaluate("window.hits"), 0)
+
+
+    async def test_mode_and_click_evidence(self):
+        mode = "visible" if os.getenv("LIVE_VISIBLE") == "1" else "headless"
+        status = await self.agent("status", {})
+        self.assertEqual(status["mode"], mode)
+        await self.page.set_content("""<button onclick="window.hits++;
+            setTimeout(()=>document.querySelector('p').textContent='Draft saved',100)">Save</button>
+            <p>Draft ready</p><script>window.hits=0</script>""")
+        target = await self.target("Save")
+        other = "visible" if mode == "headless" else "headless"
+        with self.assertRaisesRegex(ValueError, "Mode mismatch"):
+            await self.agent("click", {**target, "require_mode":other})
+        with self.assertRaisesRegex(ValueError, "already visible"):
+            await self.agent("click", {**target, "expect_text":"Draft ready"})
+        self.assertEqual(await self.page.evaluate("window.hits"), 0)
+        result = await self.agent("click", {**await self.target("Save"),
+            "require_mode":mode, "expect_text":"Draft saved"})
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["tab"], status["tab"])
+        self.assertEqual(await self.page.evaluate("window.hits"), 1)
+        result = await self.agent("click", await self.target("Save"))
+        self.assertFalse(result["verified"])
+        self.assertEqual(await self.page.evaluate("window.hits"), 2)
+
+    async def test_unknown_click_never_repeats(self):
+        await self.page.set_content("""<button onclick="window.hits++;this.nextElementSibling.textContent='Not saved'">Next</button>
+            <p></p><script>window.hits=0</script>""")
+        target = await self.target("Next")
+        with self.assertRaisesRegex(ValueError, "Outcome unverified"):
+            await self.agent("click", {**target, "expect_text":"saved"})
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            await self.agent("click", target)
+        self.assertEqual(await self.page.evaluate("window.hits"), 1)
