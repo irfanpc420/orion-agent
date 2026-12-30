@@ -2,6 +2,10 @@
 
 This native preview runs the existing Go agent loop, provider clients, permission gate and in-memory conversation store. The CLI and JSON Lines worker target Windows 10 and 11 on x64. Keep your Linux installation for the full agent.
 
+## One-command launch
+
+Use [the PowerShell command](../README.md#start-orion-with-one-command) from any directory, or run `.\start.ps1` from this checkout. `.\start.ps1 -Check` needs no provider account. The [launcher guide](one-command.md) explains the local installation, free-pool mode and recovery.
+
 ## Build and check
 
 Install the Go version in [go.mod](../go.mod) and open PowerShell at the repository root. The script uses the installed Go toolchain. It runs tests with a local model fixture, builds both programs, checks the tool list, runs the offline calculator and writes SHA-256 checksums.
