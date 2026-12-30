@@ -1,6 +1,9 @@
 # Run from any directory with PowerShell and the Go toolchain in go.mod.
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\bin\windows-amd64'))
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\bin\windows-amd64'),
+    [switch]$QuickStart
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -23,8 +26,10 @@ try {
         [Environment]::SetEnvironmentVariable($key, $settings[$key], 'Process')
     }
     Invoke-OrionGo version
-    Invoke-OrionGo vet ./internal/filelock ./internal/launchargs ./internal/winhost
-    Invoke-OrionGo test -count=1 -timeout 3m ./internal/filelock ./internal/launchargs ./internal/winhost
+    if (-not $QuickStart) {
+        Invoke-OrionGo vet ./internal/filelock ./internal/launchargs ./internal/winhost
+        Invoke-OrionGo test -count=1 -timeout 3m ./internal/filelock ./internal/launchargs ./internal/winhost
+    }
     [IO.Directory]::CreateDirectory($destination) | Out-Null
     foreach ($tool in 'orion', 'oriond') {
         $binary = Join-Path $destination "$tool.exe"

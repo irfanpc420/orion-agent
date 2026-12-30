@@ -73,6 +73,12 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 </tr>
 </table>
 
+## Start from a checkout
+
+From this repository's root, run `bash start.sh` on Linux or `.\start.ps1` in Windows PowerShell.
+The launcher builds Orion and opens chat. It can install a checksum-verified Go toolchain for the current user.
+Use `bash start.sh --check` or `.\start.ps1 -Check` to build and verify without a model account.
+
 ## Windows x64 preview
 
 [Build and use the Windows preview](docs/windows.md) for native chat, interactive web requests and a local JSON Lines worker. Linux remains the full desktop and daemon target.
