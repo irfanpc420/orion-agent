@@ -74,18 +74,18 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 ## Start Orion with one command
 
-Run the command for your system in a regular user terminal. It downloads [Orion aa040321](https://github.com/irfanpc420/orion-agent/tree/aa040321181fc2fc7a7eeb13df24fbda70ac1217), checks the archive, builds Orion and opens chat. Git and a system Go installation are optional. Review the [Linux](https://github.com/irfanpc420/orion-agent/blob/4c7b235c67ac93a70696657f8708182e883b723b/get.sh) or [Windows](https://github.com/irfanpc420/orion-agent/blob/4c7b235c67ac93a70696657f8708182e883b723b/get.ps1) bootstrap before running downloaded code.
+Run the command for your system in a regular user terminal. It downloads [Orion e15f9a45](https://github.com/irfanpc420/orion-agent/tree/e15f9a4599fcd95563fd64ee0b2d9198d21897b1), checks the archive, builds Orion and opens chat. Git and a system Go installation are optional. Review the [Linux](https://github.com/irfanpc420/orion-agent/blob/2e01d1143a4da6b787a025ee858ad5afe984c4a2/get.sh) or [Windows](https://github.com/irfanpc420/orion-agent/blob/2e01d1143a4da6b787a025ee858ad5afe984c4a2/get.ps1) bootstrap before running downloaded code.
 
 **Linux with Bash**
 
 ```bash
-launcher=$(curl -qfsSL https://raw.githubusercontent.com/irfanpc420/orion-agent/4c7b235c67ac93a70696657f8708182e883b723b/get.sh) && bash -c "$launcher"
+launcher=$(curl -qfsSL https://raw.githubusercontent.com/irfanpc420/orion-agent/2e01d1143a4da6b787a025ee858ad5afe984c4a2/get.sh) && bash -c "$launcher"
 ```
 
 **Windows x64 with PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/irfanpc420/orion-agent/4c7b235c67ac93a70696657f8708182e883b723b/get.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/irfanpc420/orion-agent/2e01d1143a4da6b787a025ee858ad5afe984c4a2/get.ps1')))
 ```
 
 Choose **1** for the OpenRouter free pool with your own key or **2** for a running local Ollama model. Linux reuses an existing configuration. Read [first launch, verification and recovery](docs/one-command.md) for prerequisites and options.
