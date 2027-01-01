@@ -3,8 +3,8 @@
 set +x
 set -euo pipefail
 launch_orion() {
-    local rev=fdbef3d02d07d81fd7052285ddd86987e67df51b
-    local digest=c17da8220f31f886db398b70440f9b2feb037e85256d501c0ba34f17bba48934
+    local rev=bd3512ac9fdf9f54ac72ee6b805c2cd12b313aa9
+    local digest=fb73125e33e497e580ab7ab52f6cf4d8bb252200372ef413834c96bb1bad695c
     local root="$HOME/.local/share/orion-start"
     local release="$root/$rev"
     [[ $(uname -s) == Linux && $HOME == /* ]] || { echo 'Use this launcher on Linux with a home directory.' >&2; exit 1; }
