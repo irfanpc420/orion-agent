@@ -11,8 +11,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use get.sh on Linux.' }
-$rev = '1ee301df2746fe42fa93b80b865339b6bc09baa3'
-$digest = '5f5260035216dcb2e0d524c420b99d87f5be53a21b3930a1d9a54383130242b7'
+$rev = 'aa040321181fc2fc7a7eeb13df24fbda70ac1217'
+$digest = 'cad48d939d5240c9b105d2616b9cdf073708c572d21ef9b338ce80f5e76cbe3b'
 $root = Join-Path $env:LOCALAPPDATA 'OrionStart'
 $release = Join-Path $root $rev
 $entry = Join-Path $release 'start.ps1'
