@@ -863,6 +863,17 @@ func (p *freePoolProvider) candidates(ctx context.Context, req ChatRequest, clie
 		return nil, poolError(ctx, fmt.Errorf("openrouter free pool: all %d eligible free model(s) are cooling down after failures: %w",
 			len(eligible), &APIError{Provider: "openrouter", Status: http.StatusTooManyRequests, Body: "free pool exhausted (all models cooling down)"}))
 	}
+	// Reuse the last successful catalog ID within this turn. Preference
+	// can only reorder already eligible, non-cooling free candidates.
+	if req.PreferredFreeModel != "" {
+		for i, m := range ranked {
+			if m.ID == req.PreferredFreeModel {
+				copy(ranked[1:i+1], ranked[:i])
+				ranked[0] = m
+				break
+			}
+		}
+	}
 	if len(ranked) > p.maxAttempts {
 		ranked = ranked[:p.maxAttempts]
 	}
@@ -912,16 +923,25 @@ func validPoolCalls(tools []ToolDefinition, calls []ToolCall) bool {
 		if err := json.Unmarshal([]byte(c.Arguments), &args); err != nil || args == nil {
 			return false
 		}
-		if req, ok := td.Parameters["required"].([]any); ok {
-			for _, r := range req {
-				name, ok := r.(string)
-				if !ok {
-					continue
-				}
+		// In-process tools use []string. JSON-decoded tools use []any.
+		// A malformed required list must not award the model tool credit.
+		switch req := td.Parameters["required"].(type) {
+		case nil:
+		case []string:
+			for _, name := range req {
 				if _, present := args[name]; !present {
 					return false
 				}
 			}
+		case []any:
+			for _, r := range req {
+				name, ok := r.(string)
+				if _, present := args[name]; !ok || !present {
+					return false
+				}
+			}
+		default:
+			return false
 		}
 		if props, ok := td.Parameters["properties"].(map[string]any); ok {
 			for name, spec := range props {
@@ -967,6 +987,20 @@ func poolArgTypeOK(typ string, v any) bool {
 		return v == nil
 	}
 	return true // unknown schema type: not this check's call
+}
+
+// Keep streaming and ordinary replies on the same scoring and affinity
+// path. A malformed tool call should not lock a retry onto that model.
+func (p *freePoolProvider) acceptResponse(id string, req ChatRequest, resp *ChatResponse, dur time.Duration) {
+	calls := resp.Message.ToolCalls
+	valid := validPoolCalls(req.Tools, calls)
+	p.recordSuccess(id, len(req.Tools) > 0, valid, dur)
+	if len(calls) == 0 || valid {
+		resp.PoolModelID = id
+	}
+	if resp.ServingModel == "" {
+		resp.ServingModel = id
+	}
 }
 
 func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolValid bool, dur time.Duration) {
@@ -1085,10 +1119,7 @@ func (p *freePoolProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResp
 		resp, err := p.subProvider(m.ID, client).Chat(ctx, req)
 		dur := p.now().Sub(start)
 		if err == nil {
-			p.recordSuccess(m.ID, toolTurn, validPoolCalls(req.Tools, resp.Message.ToolCalls), dur)
-			if resp.ServingModel == "" {
-				resp.ServingModel = m.ID
-			}
+			p.acceptResponse(m.ID, req, resp, dur)
 			return resp, nil
 		}
 		if ctx.Err() != nil {
@@ -1142,10 +1173,7 @@ func (p *freePoolProvider) Stream(ctx context.Context, req ChatRequest, fn func(
 		resp, err := p.subProvider(m.ID, client).Stream(ctx, req, wrapped)
 		dur := p.now().Sub(start)
 		if err == nil {
-			p.recordSuccess(m.ID, toolTurn, validPoolCalls(req.Tools, resp.Message.ToolCalls), dur)
-			if resp.ServingModel == "" {
-				resp.ServingModel = m.ID
-			}
+			p.acceptResponse(m.ID, req, resp, dur)
 			return resp, nil
 		}
 		if fnErr != nil {

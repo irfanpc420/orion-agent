@@ -39,9 +39,18 @@ func TestValidPoolCalls(t *testing.T) {
 		{"no-call", nil, false},
 		{"one-bad-of-two", []ToolCall{{Name: "weather", Arguments: `{"city":"Dhaka"}`}, {Name: "weather", Arguments: `{}`}}, false},
 	}
-	for _, c := range cases {
-		if got := validPoolCalls(tools, c.calls); got != c.want {
-			t.Errorf("%s: validPoolCalls=%v want %v", c.name, got, c.want)
+	for _, required := range []any{[]any{"city"}, []string{"city"}} {
+		tools[0].Parameters["required"] = required
+		for _, c := range cases {
+			if got := validPoolCalls(tools, c.calls); got != c.want {
+				t.Errorf("%T %s: validPoolCalls=%v want %v", required, c.name, got, c.want)
+			}
+		}
+	}
+	for _, malformed := range []any{"city", []any{42}} {
+		tools[0].Parameters["required"] = malformed
+		if validPoolCalls(tools, cases[0].calls) {
+			t.Errorf("gave credit with malformed required list %v", malformed)
 		}
 	}
 }

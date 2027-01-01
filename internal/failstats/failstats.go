@@ -296,6 +296,10 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 	if _, ok := kv["cache_covered"]; ok {
 		rec.HasCacheCovered = true
 		rec.CacheCovered = num("cache_covered")
+	} else if _, ok := kv["cache_prompt"]; ok {
+		// Earlier fork logs used cache_prompt for the same denominator.
+		rec.HasCacheCovered = true
+		rec.CacheCovered = num("cache_prompt")
 	}
 	if raw, ok := kv["cache_reported"]; ok {
 		rec.HasCacheReported = true
@@ -306,6 +310,9 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 		default:
 			rec.Corrupt = true
 		}
+	}
+	if rec.HasCacheCovered && (rec.CacheCovered > rec.Prompt || rec.Cached > rec.CacheCovered || (rec.CacheCovered > 0 && !rec.CacheReported)) {
+		rec.Corrupt = true
 	}
 	switch m[3] {
 	case "refused":

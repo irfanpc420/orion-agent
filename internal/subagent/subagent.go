@@ -718,14 +718,6 @@ func (m *Manager) Forget(id string) bool {
 // recorded, instead of living until the per-task timeout.
 func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.CancelFunc) {
 	defer m.wg.Done()
-	// slotTransferred is set when the late-arrival waiter takes over
-	// releasing the slot (executor still alive at record time).
-	slotTransferred := false
-	defer func() {
-		if !slotTransferred {
-			<-m.sem
-		}
-	}()
 	if cancel != nil {
 		defer cancel()
 	}
@@ -812,16 +804,18 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 	// disk (or queued, if the attempt failed not-landed).
 	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
 	_ = m.attemptPersistLocked()
+	// Ordinary completion publishes capacity before Wait returns. A still
+	// running executor keeps its slot until awaitLateOutcome records usage.
+	if !lateUsage {
+		<-m.sem
+	}
 	close(entry.done)
 	m.mu.Unlock()
-	// S3c: a finished task is the idle-handoff trigger.
-	m.notifyFinish(entry.task.ID, entry.task.ChatID)
 	if lateUsage {
 		// The executor is still running: it keeps counting against
 		// maxConcurrent (F27). Slot ownership transfers to the
 		// waiter, which releases it only after the executor
 		// returns and its late usage is recorded.
-		slotTransferred = true
 		// Track the late-outcome waiter in m.wg so Shutdown
 		// waits for its persist too: the waiter writes the
 		// settled usage to the snapshot, and a Shutdown that
@@ -836,6 +830,8 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 		m.wg.Add(1)
 		go m.awaitLateOutcome(entry, ch)
 	}
+	// S3c: a finished task is the idle-handoff trigger.
+	m.notifyFinish(entry.task.ID, entry.task.ChatID)
 }
 
 // awaitLateOutcome waits for a timed-out or cancelled task's

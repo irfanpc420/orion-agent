@@ -121,6 +121,8 @@ type ChatRequest struct {
 	// Callers sending tools with a stable core (the agent loop)
 	// set the exact count.
 	StableTools int `json:"-"`
+	// Only eligible free candidates can satisfy this turn-local hint.
+	PreferredFreeModel string `json:"-"`
 }
 
 // Usage reports token consumption when the provider supplies it.
@@ -291,6 +293,8 @@ type ChatResponse struct {
 	// Empty when the provider reports none — callers fall back to
 	// the configured model, exactly as before.
 	ServingModel string `json:"serving_model,omitempty"`
+	// The ID selected from the free catalog can differ from the wire model.
+	PoolModelID string `json:"-"`
 }
 
 // Provider is the interface every LLM provider must implement.
