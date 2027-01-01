@@ -35,8 +35,13 @@
   // enabled): instead of one pinned model, Orion discovers
   // OpenRouter's live free pool from its catalog and rotates
   // across verifiably 0/0-priced, tool-capable models by learned
-  // health (success/tool success/latency) with cooldowns. The
-  // pinned "model" is NOT a fallback while the pool is on: an
+  // health (success/tool success/latency) with cooldowns. Within
+  // a turn Orion prefers the previous successful model if still
+  // eligible. /usage shows each catalog model's cache hit rate
+  // over covered prompt tokens and coverage over all prompt tokens
+  // (including estimates). Missing splits show as unknown. These
+  // counters belong to the active router and reset on restart.
+  // The pinned "model" is NOT a fallback while the pool is on: an
   // empty/exhausted/cooled pool or a catalog failure is an
   // error, never a paid call — and pool failures do NOT fail
   // over to another provider in the fallback chain either, so

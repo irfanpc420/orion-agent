@@ -62,6 +62,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"sort"
@@ -198,6 +199,14 @@ type freePoolModel struct {
 	VisionCapable bool
 }
 
+// FreePoolCache tracks prompt volume for one catalog model. Total includes
+// estimates. Only covered prompt tokens contribute to the cache hit rate.
+type FreePoolCache struct {
+	PromptTokens  int64
+	CoveredTokens int64
+	HitTokens     int64
+}
+
 // freePoolModelStat is the learned health record for one model.
 // The exported copy is FreePoolModelStat.
 type freePoolModelStat struct {
@@ -207,6 +216,7 @@ type freePoolModelStat struct {
 	ToolAttempts      int
 	ToolSuccesses     int
 	ToolCallResponses int
+	Cache             FreePoolCache
 	LatencyEWMAms     float64
 	ConsecutiveFails  int
 	CooldownUntil     time.Time
@@ -228,6 +238,7 @@ type FreePoolModelStat struct {
 	ToolAttempts      int
 	ToolSuccesses     int
 	ToolCallResponses int
+	Cache             FreePoolCache
 	LatencyEWMAms     float64
 	CooldownUntil     time.Time
 	LastErrorClass    string
@@ -994,7 +1005,7 @@ func poolArgTypeOK(typ string, v any) bool {
 func (p *freePoolProvider) acceptResponse(id string, req ChatRequest, resp *ChatResponse, dur time.Duration) {
 	calls := resp.Message.ToolCalls
 	valid := validPoolCalls(req.Tools, calls)
-	p.recordSuccess(id, len(req.Tools) > 0, valid, dur)
+	p.recordSuccess(id, len(req.Tools) > 0, valid, dur, resp.Usage)
 	if len(calls) == 0 || valid {
 		resp.PoolModelID = id
 	}
@@ -1003,12 +1014,21 @@ func (p *freePoolProvider) acceptResponse(id string, req ChatRequest, resp *Chat
 	}
 }
 
-func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolValid bool, dur time.Duration) {
+func (p *freePoolProvider) recordSuccess(id string, toolTurn bool, toolValid bool, dur time.Duration, u Usage) {
 	p.state.mu.Lock()
 	defer p.state.mu.Unlock()
 	st := p.statLocked(id)
 	st.Attempts++
 	st.Successes++
+	// Update the counters with the outcome under the same lock. Missing
+	// splits affect coverage only. Never convert an unknown hit into zero.
+	if prompt := int64(u.PromptTokens); prompt > 0 && prompt <= math.MaxInt64-st.Cache.PromptTokens {
+		st.Cache.PromptTokens += prompt
+		if covered := u.CoveredPrompt(); covered > 0 && u.PromptCacheHitTokens >= 0 && u.PromptCacheHitTokens <= covered {
+			st.Cache.CoveredTokens += int64(covered)
+			st.Cache.HitTokens += int64(u.PromptCacheHitTokens)
+		}
+	}
 	st.ConsecutiveFails = 0
 	st.CooldownUntil = time.Time{}
 	if toolTurn {
@@ -1235,6 +1255,7 @@ func (s *freePoolState) statsSnapshot() []FreePoolModelStat {
 			rec.ToolAttempts = st.ToolAttempts
 			rec.ToolSuccesses = st.ToolSuccesses
 			rec.ToolCallResponses = st.ToolCallResponses
+			rec.Cache = st.Cache
 			rec.LatencyEWMAms = st.LatencyEWMAms
 			rec.CooldownUntil = st.CooldownUntil
 			rec.LastErrorClass = st.LastErrorClass
@@ -1299,6 +1320,13 @@ func FreePoolUsageLines() []string {
 			line := fmt.Sprintf("  %s: %d/%d ok", rec.Model, rec.Successes, rec.Attempts)
 			if rec.ToolAttempts > 0 {
 				line += fmt.Sprintf(", tools %d/%d", rec.ToolSuccesses, rec.ToolAttempts)
+			}
+			if c := rec.Cache; c.CoveredTokens > 0 {
+				line += fmt.Sprintf(", cache %.1f%% hit (%.1f%% coverage)",
+					100*float64(c.HitTokens)/float64(c.CoveredTokens),
+					100*float64(c.CoveredTokens)/float64(c.PromptTokens))
+			} else if rec.Successes > 0 {
+				line += ", cache unknown"
 			}
 			if rec.LatencyEWMAms > 0 {
 				line += fmt.Sprintf(", ~%dms", int(rec.LatencyEWMAms))

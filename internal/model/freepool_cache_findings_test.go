@@ -57,9 +57,9 @@ func TestValidPoolCalls(t *testing.T) {
 
 func TestRecordSuccessToolCreditOnlyValid(t *testing.T) {
 	p := &freePoolProvider{state: &freePoolState{stats: map[string]*freePoolModelStat{}}, now: time.Now}
-	p.recordSuccess("bad", true, false, time.Millisecond)
-	p.recordSuccess("none", true, false, time.Millisecond)
-	p.recordSuccess("good", true, true, time.Millisecond)
+	p.recordSuccess("bad", true, false, time.Millisecond, Usage{})
+	p.recordSuccess("none", true, false, time.Millisecond, Usage{})
+	p.recordSuccess("good", true, true, time.Millisecond, Usage{})
 	for id, wantTool := range map[string]int{"bad": 0, "none": 0, "good": 1} {
 		st := p.state.stats[id]
 		if st.ToolAttempts != 1 || st.ToolSuccesses != wantTool {
